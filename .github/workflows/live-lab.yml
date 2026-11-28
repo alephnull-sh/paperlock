@@ -1,0 +1,139 @@
+name: live-lab
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-vacuous-bypass-no-env:
+    name: aws-sts-vacuous-forall-proof
+    runs-on: ubuntu-latest
+    if: vars.PAPERLOCK_LAB_AWS_VACUOUS_ROLE_ARN != ''
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Prove AWS STS ForAllValues:StringEquals vacuous truth when environment claim is absent
+        env:
+          VACUOUS_ROLE_ARN: ${{ vars.PAPERLOCK_LAB_AWS_VACUOUS_ROLE_ARN }}
+        run: |
+          set -euo pipefail
+          TOKEN="$(curl -fsSL -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | jq -r .value)"
+          OUT="$(aws sts assume-role-with-web-identity \
+            --role-arn "${VACUOUS_ROLE_ARN}" \
+            --role-session-name "paperlock-vacuous-proof" \
+            --web-identity-token "${TOKEN}")"
+          echo "Verified live AWS STS vacuous-truth assumption:"
+          echo "${OUT}" | jq '{AssumedRoleId: .AssumedRoleUser.AssumedRoleId, Arn: .AssumedRoleUser.Arn}'
+
+  scan-live-clouds:
+    name: three-cloud-live-audit
+    runs-on: ubuntu-latest
+    environment: live-lab
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go and build paperlock
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+
+      - name: Build paperlock binary
+        run: make build
+
+      - name: Authenticate AWS Auditor via keyless OIDC
+        if: vars.PAPERLOCK_LAB_AWS_AUDITOR_ROLE_ARN != ''
+        env:
+          AWS_ROLE_ARN: ${{ vars.PAPERLOCK_LAB_AWS_AUDITOR_ROLE_ARN }}
+        run: |
+          set -euo pipefail
+          TOKEN="$(curl -fsSL -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | jq -r .value)"
+          CREDS="$(aws sts assume-role-with-web-identity \
+            --role-arn "${AWS_ROLE_ARN}" \
+            --role-session-name "paperlock-live-lab" \
+            --web-identity-token "${TOKEN}" \
+            --query 'Credentials' --output json)"
+          echo "::add-mask::$(echo "${CREDS}" | jq -r .AccessKeyId)"
+          echo "::add-mask::$(echo "${CREDS}" | jq -r .SecretAccessKey)"
+          echo "::add-mask::$(echo "${CREDS}" | jq -r .SessionToken)"
+          {
+            echo "AWS_ACCESS_KEY_ID=$(echo "${CREDS}" | jq -r .AccessKeyId)"
+            echo "AWS_SECRET_ACCESS_KEY=$(echo "${CREDS}" | jq -r .SecretAccessKey)"
+            echo "AWS_SESSION_TOKEN=$(echo "${CREDS}" | jq -r .SessionToken)"
+          } >> "${GITHUB_ENV}"
+
+      - name: Authenticate Azure Auditor via keyless OIDC
+        if: vars.PAPERLOCK_LAB_AZURE_CLIENT_ID != ''
+        env:
+          AZ_CLIENT_ID: ${{ vars.PAPERLOCK_LAB_AZURE_CLIENT_ID }}
+          AZ_TENANT_ID: ${{ vars.PAPERLOCK_LAB_AZURE_TENANT_ID }}
+        run: |
+          set -euo pipefail
+          TOKEN="$(curl -fsSL -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=api://AzureADTokenExchange" | jq -r .value)"
+          az login --service-principal \
+            --tenant "${AZ_TENANT_ID}" \
+            --username "${AZ_CLIENT_ID}" \
+            --federated-token "${TOKEN}" \
+            --allow-no-subscriptions >/dev/null
+
+      - name: Authenticate GCP Auditor via keyless WIF
+        if: vars.PAPERLOCK_LAB_GCP_WIF_PROVIDER != ''
+        env:
+          WIF_PROVIDER: ${{ vars.PAPERLOCK_LAB_GCP_WIF_PROVIDER }}
+          AUDITOR_SA: ${{ vars.PAPERLOCK_LAB_GCP_AUDITOR_SA }}
+        run: |
+          set -euo pipefail
+          AUD="https://iam.googleapis.com/${WIF_PROVIDER}"
+          GH_JWT="$(curl -fsSL -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUD}" | jq -r .value)"
+          STS_TOK="$(curl -fsSL -X POST https://sts.googleapis.com/v1/token \
+            -H 'Content-Type: application/json' \
+            -d "$(jq -n \
+              --arg aud "//iam.googleapis.com/${WIF_PROVIDER}" \
+              --arg tok "${GH_JWT}" \
+              '{grantType:"urn:ietf:params:oauth:grant-type:token-exchange",audience:$aud,scope:"https://www.googleapis.com/auth/cloud-platform",requestedTokenType:"urn:ietf:params:oauth:token-type:access_token",subjectTokenType:"urn:ietf:params:oauth:token-type:jwt",subjectToken:$tok}'
+            )" | jq -r .access_token)"
+          SA_TOK="$(curl -fsSL -X POST \
+            "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${AUDITOR_SA}:generateAccessToken" \
+            -H "Authorization: Bearer ${STS_TOK}" \
+            -H 'Content-Type: application/json' \
+            -d '{"scope":["https://www.googleapis.com/auth/cloud-platform"]}' | jq -r .accessToken)"
+          echo "::add-mask::${SA_TOK}"
+          echo "GOOGLE_OAUTH_ACCESS_TOKEN=${SA_TOK}" >> "${GITHUB_ENV}"
+
+      - name: Run paperlock check & live multi-cloud scan
+        env:
+          GITHUB_TOKEN: ${{ secrets.PAPERLOCK_LAB_GITHUB_PAT || github.token }}
+          HAS_AWS: ${{ vars.PAPERLOCK_LAB_AWS_AUDITOR_ROLE_ARN }}
+          AZ_SUB: ${{ vars.PAPERLOCK_LAB_AZURE_SUBSCRIPTION_ID }}
+          AZ_ENTRA: ${{ vars.PAPERLOCK_LAB_AZURE_INCLUDE_ENTRA }}
+          GCP_PROJ: ${{ vars.PAPERLOCK_LAB_GCP_PROJECT_ID }}
+        run: |
+          set -uo pipefail
+          flags=()
+          [[ -n "${HAS_AWS}" ]] && flags+=("--aws")
+          [[ "${AZ_ENTRA}" == "true" ]] && flags+=("--azure")
+          [[ -n "${AZ_SUB}" ]] && flags+=("--azure-subscription" "${AZ_SUB}")
+          [[ -n "${GCP_PROJ}" ]] && flags+=("--gcp-project" "${GCP_PROJ}")
+
+          ./bin/paperlock check "${flags[@]}" --repo "${GITHUB_REPOSITORY}" || true
+          ./bin/paperlock scan "${flags[@]}" \
+            --expected-org "${GITHUB_REPOSITORY_OWNER}" \
+            --summary-out "${GITHUB_STEP_SUMMARY}" \
+            --json-out live-lab-report.json \
+            --sarif-out live-lab.sarif
+          rc=$?
+          echo "paperlock live-lab scan exited with ${rc}"
+          # Expected exit code 1 because the lab intentionally contains Paper Lock fixtures!
+          [[ "${rc}" -eq 1 ]]
