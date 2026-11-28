@@ -1,6 +1,7 @@
 package redact
 
 import (
+	"cmp"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/alephnull-sh/paperlock/internal/domain"
@@ -101,11 +103,21 @@ func (r *Redactor) redactFreeText(s string, replacements map[string]string) stri
 	if s == "" {
 		return ""
 	}
-	out := s
-	for raw, pseudo := range replacements {
+	keys := make([]string, 0, len(replacements))
+	for raw := range replacements {
 		if len(raw) >= 3 && raw != "*" && raw != "aws" && raw != "gcp" && raw != "azure" {
-			out = strings.ReplaceAll(out, raw, pseudo)
+			keys = append(keys, raw)
 		}
+	}
+	slices.SortFunc(keys, func(a, b string) int {
+		if c := cmp.Compare(len(b), len(a)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	out := s
+	for _, raw := range keys {
+		out = strings.ReplaceAll(out, raw, replacements[raw])
 	}
 	out = awsAccountRe.ReplaceAllStringFunc(out, func(m string) string {
 		return r.token("acct", m)
