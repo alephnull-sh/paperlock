@@ -653,7 +653,9 @@ func buildHints(allow compiledStatement, denies []compiledStatement) policy.Scop
 			if len(c.values) > 0 {
 				auxWf = c.values[0]
 			}
-		case "aud", "iss", "runner_environment", "actor", "event_name", "ref_type":
+		case "ref_protected":
+			// Evaluated directly via ClaimBag; prevents treating as org custom property
+		case "aud", "iss", "runner_environment", "actor", "event_name", "ref_type", "repository_visibility":
 			// Handled via evaluation
 		default:
 			if len(c.values) > 0 {

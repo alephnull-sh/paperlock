@@ -126,8 +126,8 @@ runs:
         SUMMARY_TMP="$(mktemp)"
         args+=("--summary-out" "${SUMMARY_TMP}")
 
-        "${PAPERLOCK_BIN}" "${args[@]}"
-        rc=$?
+        rc=0
+        "${PAPERLOCK_BIN}" "${args[@]}" || rc=$?
         echo "exit_code=${rc}" >> "${GITHUB_OUTPUT}"
 
         if [[ -s "${SUMMARY_TMP}" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then

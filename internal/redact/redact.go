@@ -172,6 +172,12 @@ func (r *Redactor) RedactReport(rep *domain.Report) *domain.Report {
 			if f.TargetScope != "" {
 				rf.TargetScope = r.token("scope", f.TargetScope)
 				repl[f.TargetScope] = rf.TargetScope
+				if envName, ok := strings.CutPrefix(f.TargetScope, "environment:"); ok && len(envName) >= 3 {
+					repl[envName] = r.token("env", envName)
+				}
+				if brName, ok := strings.CutPrefix(f.TargetScope, "refs/heads/"); ok && len(brName) >= 3 && brName != "main" {
+					repl[brName] = r.token("branch", brName)
+				}
 			}
 			if f.SourceLocation != "" {
 				rf.SourceLocation = r.token("src", f.SourceLocation)
