@@ -1,0 +1,104 @@
+{
+  "schema_version": "paperlock.cloud-bundle.v1",
+  "captured_at": "2026-11-27T21:00:00Z",
+  "identities": [
+    {
+      "provider": "aws",
+      "id": "arn:aws:iam::111122223333:role/prod-terraform-deploy",
+      "name": "prod-terraform-deploy",
+      "privilege": "admin",
+      "aws": {
+        "role_arn": "arn:aws:iam::111122223333:role/prod-terraform-deploy",
+        "assume_role_policy_document": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "GitHubProdEnv",
+              "Effect": "Allow",
+              "Principal": {
+                "Federated": "arn:aws:iam::111122223333:oidc-provider/token.actions.githubusercontent.com"
+              },
+              "Action": "sts:AssumeRoleWithWebIdentity",
+              "Condition": {
+                "StringEquals": {
+                  "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+                  "token.actions.githubusercontent.com:sub": "repo:acme/infra:environment:prod"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "provider": "azure",
+      "id": "azure:app/payments-deployer",
+      "name": "payments-deployer",
+      "azure": {
+        "application_id": "00000000-1111-2222-3333-444444444444",
+        "credentials": [
+          {
+            "name": "main-deploy",
+            "issuer": "https://token.actions.githubusercontent.com",
+            "audiences": ["api://AzureADTokenExchange"],
+            "claims_matching_expression": {
+              "language_version": 1,
+              "value": "claims['sub'] eq 'repo:acme/payments:ref:refs/heads/main'"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "provider": "gcp",
+      "id": "gcp:sa/ci-release@prod-42.iam.gserviceaccount.com",
+      "name": "ci-release",
+      "gcp": {
+        "project_id": "prod-42",
+        "project_number": "123456789012",
+        "pool_id": "github-pool",
+        "provider_id": "github-prov",
+        "issuer_uri": "https://token.actions.githubusercontent.com",
+        "attribute_mapping": {
+          "google.subject": "assertion.sub",
+          "attribute.repository": "assertion.repository"
+        },
+        "bindings": [
+          {
+            "role": "roles/iam.workloadIdentityUser",
+            "member": "principalSet://iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/github-pool/attribute.repository/acme/public-sdk"
+          }
+        ]
+      }
+    },
+    {
+      "provider": "aws",
+      "id": "arn:aws:iam::111122223333:role/tf-plan-readonly",
+      "name": "tf-plan-readonly",
+      "privilege": "readonly",
+      "aws": {
+        "role_arn": "arn:aws:iam::111122223333:role/tf-plan-readonly",
+        "assume_role_policy_document": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Federated": "arn:aws:iam::111122223333:oidc-provider/token.actions.githubusercontent.com"
+              },
+              "Action": "sts:AssumeRoleWithWebIdentity",
+              "Condition": {
+                "StringEquals": {
+                  "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
+                },
+                "StringLike": {
+                  "token.actions.githubusercontent.com:sub": "repo:acme/infra:ref:refs/heads/*"
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

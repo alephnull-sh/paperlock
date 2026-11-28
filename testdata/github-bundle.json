@@ -1,0 +1,119 @@
+{
+  "schema_version": "paperlock.vcs-bundle.v1",
+  "captured_at": "2026-11-27T21:00:00Z",
+  "orgs": {
+    "acme": {
+      "state": "verified",
+      "value": {
+        "login": "acme",
+        "id": 98123,
+        "oidc_subject_template": {
+          "state": "verified",
+          "value": {
+            "use_default": true
+          }
+        }
+      }
+    }
+  },
+  "repos": {
+    "acme/infra": {
+      "state": "verified",
+      "value": {
+        "owner": "acme",
+        "name": "infra",
+        "full_name": "acme/infra",
+        "id": 1001,
+        "owner_id": 98123,
+        "private": true,
+        "default_branch": "main",
+        "created_at": "2025-02-01T00:00:00Z",
+        "oidc_subject_template": {
+          "state": "verified",
+          "value": {
+            "use_default": true
+          }
+        },
+        "branches": {
+          "main": {
+            "state": "verified",
+            "value": {
+              "protected": true,
+              "requires_pull_request": true,
+              "required_approving_reviews": 2
+            }
+          }
+        },
+        "environments": {
+          "prod": {
+            "state": "verified",
+            "value": {
+              "name": "prod",
+              "required_reviewers_count": 0,
+              "prevent_self_review": false,
+              "branch_policy_mode": "all_branches"
+            }
+          }
+        }
+      }
+    },
+    "acme/payments": {
+      "state": "verified",
+      "value": {
+        "owner": "acme",
+        "name": "payments",
+        "full_name": "acme/payments",
+        "id": 441902,
+        "owner_id": 98123,
+        "private": true,
+        "default_branch": "main",
+        "created_at": "2026-09-01T00:00:00Z",
+        "oidc_subject_template": {
+          "state": "verified",
+          "value": {
+            "use_default": true
+          }
+        },
+        "branches": {
+          "main": {
+            "state": "verified",
+            "value": {
+              "protected": true,
+              "requires_pull_request": true,
+              "required_approving_reviews": 1
+            }
+          }
+        }
+      }
+    },
+    "acme/public-sdk": {
+      "state": "verified",
+      "value": {
+        "owner": "acme",
+        "name": "public-sdk",
+        "full_name": "acme/public-sdk",
+        "id": 2001,
+        "owner_id": 98123,
+        "private": false,
+        "default_branch": "main",
+        "created_at": "2024-06-15T00:00:00Z",
+        "oidc_subject_template": {
+          "state": "verified",
+          "value": {
+            "use_default": true
+          }
+        },
+        "workflows": {
+          "state": "verified",
+          "value": [
+            {
+              "path": ".github/workflows/release.yml",
+              "grants_id_token_write": true,
+              "has_pull_request_target": true
+            }
+          ]
+        }
+      }
+    }
+  }
+}

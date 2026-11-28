@@ -1,0 +1,527 @@
+package azurepolicy
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"unicode"
+
+	"github.com/alephnull-sh/paperlock/internal/domain"
+	"github.com/alephnull-sh/paperlock/internal/policy"
+)
+
+const (
+	maxFFICBytes   = 8192
+	maxFFICDepth   = 64
+	maxDNFBranches = 32
+)
+
+type fficNode interface {
+	eval(bag domain.ClaimBag) bool
+}
+
+type fficLogicalOp int
+
+const (
+	fficAnd fficLogicalOp = iota
+	fficOr
+)
+
+type fficBinary struct {
+	op          fficLogicalOp
+	left, right fficNode
+}
+
+func (b *fficBinary) eval(bag domain.ClaimBag) bool {
+	if b.op == fficAnd {
+		return b.left.eval(bag) && b.right.eval(bag)
+	}
+	return b.left.eval(bag) || b.right.eval(bag)
+}
+
+type fficMatchOp int
+
+const (
+	fficEq fficMatchOp = iota
+	fficMatches
+)
+
+type fficPredicate struct {
+	claimKey string
+	op       fficMatchOp
+	literal  string
+}
+
+func (p *fficPredicate) eval(bag domain.ClaimBag) bool {
+	vals, ok := bag.Values(p.claimKey)
+	if !ok || len(vals) == 0 {
+		return false
+	}
+	for _, v := range vals {
+		switch p.op {
+		case fficEq:
+			if v == p.literal {
+				return true
+			}
+		case fficMatches:
+			if policy.MatchGlob(p.literal, v, false) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type tokenKind int
+
+const (
+	tokEOF tokenKind = iota
+	tokLParen
+	tokRParen
+	tokLBracket
+	tokRBracket
+	tokIdent
+	tokString
+)
+
+type token struct {
+	kind tokenKind
+	val  string
+	pos  int
+}
+
+func lexFFIC(src string) ([]token, error) {
+	if len(src) > maxFFICBytes {
+		return nil, &policy.UnsupportedExpressionError{
+			Dialect: "entra-ffic",
+			Reason:  fmt.Sprintf("expression exceeds %d bytes", maxFFICBytes),
+		}
+	}
+
+	var out []token
+	i := 0
+	for i < len(src) {
+		ch := src[i]
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+			i++
+			continue
+		}
+		switch ch {
+		case '(':
+			out = append(out, token{kind: tokLParen, val: "(", pos: i})
+			i++
+		case ')':
+			out = append(out, token{kind: tokRParen, val: ")", pos: i})
+			i++
+		case '[':
+			out = append(out, token{kind: tokLBracket, val: "[", pos: i})
+			i++
+		case ']':
+			out = append(out, token{kind: tokRBracket, val: "]", pos: i})
+			i++
+		case '\'', '"':
+			quote := ch
+			start := i
+			i++
+			var sb strings.Builder
+			closed := false
+			for i < len(src) {
+				c := src[i]
+				if c == '\\' && i+1 < len(src) {
+					sb.WriteByte(src[i+1])
+					i += 2
+					continue
+				}
+				if c == quote {
+					if i+1 < len(src) && src[i+1] == quote {
+						sb.WriteByte(quote)
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				sb.WriteByte(c)
+				i++
+			}
+			if !closed {
+				return nil, &policy.UnsupportedExpressionError{
+					Dialect: "entra-ffic",
+					Reason:  fmt.Sprintf("unterminated string literal at offset %d", start),
+				}
+			}
+			out = append(out, token{kind: tokString, val: sb.String(), pos: start})
+		default:
+			if unicode.IsLetter(rune(ch)) || unicode.IsDigit(rune(ch)) || ch == '_' || ch == '-' {
+				start := i
+				for i < len(src) {
+					r := rune(src[i])
+					if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-' {
+						i++
+					} else {
+						break
+					}
+				}
+				out = append(out, token{kind: tokIdent, val: src[start:i], pos: start})
+			} else {
+				return nil, &policy.UnsupportedExpressionError{
+					Dialect: "entra-ffic",
+					Reason:  fmt.Sprintf("unexpected character %q at offset %d", ch, i),
+				}
+			}
+		}
+	}
+	out = append(out, token{kind: tokEOF, pos: len(src)})
+	return out, nil
+}
+
+type fficParser struct {
+	tokens []token
+	idx    int
+}
+
+func parseFFICExpression(src string) (fficNode, error) {
+	if strings.TrimSpace(src) == "" {
+		return nil, &policy.UnsupportedExpressionError{
+			Dialect: "entra-ffic",
+			Reason:  "empty claimsMatchingExpression",
+		}
+	}
+	toks, err := lexFFIC(src)
+	if err != nil {
+		return nil, err
+	}
+	p := &fficParser{tokens: toks}
+	node, err := p.parseOr(0)
+	if err != nil {
+		return nil, err
+	}
+	if p.peek().kind != tokEOF {
+		return nil, &policy.UnsupportedExpressionError{
+			Dialect: "entra-ffic",
+			Reason:  fmt.Sprintf("unexpected trailing token %q at offset %d", p.peek().val, p.peek().pos),
+		}
+	}
+	return node, nil
+}
+
+func (p *fficParser) peek() token {
+	return p.tokens[p.idx]
+}
+
+func (p *fficParser) next() token {
+	t := p.tokens[p.idx]
+	if p.idx+1 < len(p.tokens) {
+		p.idx++
+	}
+	return t
+}
+
+func (p *fficParser) parseOr(depth int) (fficNode, error) {
+	if depth > maxFFICDepth {
+		return nil, &policy.UnsupportedExpressionError{
+			Dialect: "entra-ffic",
+			Reason:  "expression nesting exceeds safety limit",
+		}
+	}
+	left, err := p.parseAnd(depth + 1)
+	if err != nil {
+		return nil, err
+	}
+	for p.peek().kind == tokIdent && strings.EqualFold(p.peek().val, "or") {
+		p.next()
+		right, err := p.parseAnd(depth + 1)
+		if err != nil {
+			return nil, err
+		}
+		left = &fficBinary{op: fficOr, left: left, right: right}
+	}
+	return left, nil
+}
+
+func (p *fficParser) parseAnd(depth int) (fficNode, error) {
+	left, err := p.parsePrimary(depth + 1)
+	if err != nil {
+		return nil, err
+	}
+	for p.peek().kind == tokIdent && strings.EqualFold(p.peek().val, "and") {
+		p.next()
+		right, err := p.parsePrimary(depth + 1)
+		if err != nil {
+			return nil, err
+		}
+		left = &fficBinary{op: fficAnd, left: left, right: right}
+	}
+	return left, nil
+}
+
+func (p *fficParser) parsePrimary(depth int) (fficNode, error) {
+	if depth > maxFFICDepth {
+		return nil, &policy.UnsupportedExpressionError{
+			Dialect: "entra-ffic",
+			Reason:  "expression nesting exceeds safety limit",
+		}
+	}
+	if p.peek().kind == tokLParen {
+		p.next()
+		inner, err := p.parseOr(depth + 1)
+		if err != nil {
+			return nil, err
+		}
+		if p.peek().kind != tokRParen {
+			return nil, &policy.UnsupportedExpressionError{
+				Dialect: "entra-ffic",
+				Reason:  fmt.Sprintf("expected ')' at offset %d", p.peek().pos),
+			}
+		}
+		p.next()
+		return inner, nil
+	}
+	return p.parsePredicate()
+}
+
+func (p *fficParser) parsePredicate() (fficNode, error) {
+	head := p.next()
+	if head.kind != tokIdent || head.val != "claims" {
+		return nil, &policy.UnsupportedExpressionError{
+			Dialect: "entra-ffic",
+			Reason:  fmt.Sprintf("expected 'claims[...]' at offset %d, got %q", head.pos, head.val),
+		}
+	}
+	if p.next().kind != tokLBracket {
+		return nil, &policy.UnsupportedExpressionError{
+			Dialect: "entra-ffic",
+			Reason:  "expected '[' after claims",
+		}
+	}
+	claimTok := p.next()
+	if claimTok.kind != tokString || claimTok.val == "" {
+		return nil, &policy.UnsupportedExpressionError{
+			Dialect: "entra-ffic",
+			Reason:  "expected non-empty claim name string inside claims[...]",
+		}
+	}
+	if p.next().kind != tokRBracket {
+		return nil, &policy.UnsupportedExpressionError{
+			Dialect: "entra-ffic",
+			Reason:  "expected ']' after claim name",
+		}
+	}
+
+	opTok := p.next()
+	if opTok.kind != tokIdent {
+		return nil, &policy.UnsupportedExpressionError{
+			Dialect: "entra-ffic",
+			Reason:  fmt.Sprintf("expected operator ('eq' or 'matches') at offset %d", opTok.pos),
+		}
+	}
+	var op fficMatchOp
+	switch strings.ToLower(opTok.val) {
+	case "eq":
+		op = fficEq
+	case "matches":
+		op = fficMatches
+	default:
+		return nil, &policy.UnsupportedExpressionError{
+			Dialect: "entra-ffic",
+			Reason:  fmt.Sprintf("unsupported Entra FFIC operator %q", opTok.val),
+		}
+	}
+
+	valTok := p.next()
+	if valTok.kind != tokString && valTok.kind != tokIdent {
+		return nil, &policy.UnsupportedExpressionError{
+			Dialect: "entra-ffic",
+			Reason:  fmt.Sprintf("expected literal value after %q at offset %d", opTok.val, valTok.pos),
+		}
+	}
+
+	return &fficPredicate{
+		claimKey: claimTok.val,
+		op:       op,
+		literal:  valTok.val,
+	}, nil
+}
+
+// extractFFICSelectors expands a parsed FFIC AST into bounded conjunctive
+// clauses and extracts a TargetSelector per disjunctive branch.
+func extractFFICSelectors(root fficNode) []policy.TargetSelector {
+	clauses := expandDNF(root)
+	out := make([]policy.TargetSelector, 0, len(clauses))
+	for _, preds := range clauses {
+		out = append(out, predsToSelector(preds))
+	}
+	return out
+}
+
+func expandDNF(n fficNode) [][]*fficPredicate {
+	switch v := n.(type) {
+	case *fficPredicate:
+		return [][]*fficPredicate{{v}}
+	case *fficBinary:
+		left := expandDNF(v.left)
+		right := expandDNF(v.right)
+		if v.op == fficOr {
+			combined := append(left, right...)
+			if len(combined) > maxDNFBranches {
+				return combined[:maxDNFBranches]
+			}
+			return combined
+		}
+		// AND cross-product
+		var prod [][]*fficPredicate
+		for _, l := range left {
+			for _, r := range right {
+				merged := make([]*fficPredicate, 0, len(l)+len(r))
+				merged = append(merged, l...)
+				merged = append(merged, r...)
+				prod = append(prod, merged)
+				if len(prod) >= maxDNFBranches {
+					return prod
+				}
+			}
+		}
+		return prod
+	default:
+		return nil
+	}
+}
+
+func predsToSelector(preds []*fficPredicate) policy.TargetSelector {
+	var sel policy.TargetSelector
+	hasSub := false
+
+	for _, pr := range preds {
+		isWild := pr.op == fficMatches
+		switch pr.claimKey {
+		case "sub":
+			hasSub = true
+			parsed := policy.ParseGitHubSubjectPattern(pr.literal, isWild)
+			mergeSelector(&sel, parsed)
+		case "repository":
+			if isWild && policy.ContainsWildcard(pr.literal) {
+				parsed := policy.ParseGitHubSubjectPattern("repo:"+pr.literal+":*", true)
+				mergeSelector(&sel, parsed)
+			} else {
+				sel.Repo = pr.literal
+				if parts := strings.SplitN(pr.literal, "/", 2); len(parts) == 2 {
+					sel.Org = parts[0]
+				}
+			}
+		case "repository_owner":
+			if isWild && policy.ContainsWildcard(pr.literal) {
+				sel.Org = strings.TrimRight(pr.literal, "*?")
+				sel.IsUnanchoredOrgPrefix = true
+			} else {
+				sel.Org = pr.literal
+			}
+		case "repository_id":
+			if id, err := strconv.ParseInt(pr.literal, 10, 64); err == nil {
+				sel.RepoID = id
+				sel.HasImmutableIDPin = true
+			}
+		case "repository_owner_id":
+			if id, err := strconv.ParseInt(pr.literal, 10, 64); err == nil {
+				sel.OwnerID = id
+			}
+		case "environment":
+			sel.Environment = pr.literal
+			if isWild && policy.ContainsWildcard(pr.literal) {
+				sel.IsBranchWildcard = true
+			} else {
+				sel.IsBranchWildcard = false
+			}
+		case "ref":
+			sel.Ref = pr.literal
+			if isWild && (pr.literal == "*" || pr.literal == "refs/*" || pr.literal == "refs/heads/*") {
+				sel.IsBranchWildcard = true
+			} else if !policy.ContainsWildcard(pr.literal) {
+				sel.IsBranchWildcard = false
+			}
+		case "job_workflow_ref", "workflow_ref":
+			sel.WorkflowRef = pr.literal
+			wOrg, wRepo, wRef := policy.ExtractRepoFromWorkflowRef(pr.literal)
+			if sel.Org == "" && wOrg != "" {
+				sel.Org = wOrg
+			}
+			if sel.Repo == "" && wRepo != "" && !policy.ContainsWildcard(wRepo) {
+				sel.Repo = wRepo
+			}
+			if sel.Ref == "" && wRef != "" {
+				sel.Ref = wRef
+			}
+		case "event_name":
+			if pr.literal == "pull_request" {
+				sel.AllowsPullRequest = true
+			}
+		case "aud", "iss", "runner_environment", "actor", "ref_type":
+			// Evaluated directly
+		default:
+			if sel.CustomProperties == nil {
+				sel.CustomProperties = make(map[string]string)
+			}
+			propName := strings.TrimPrefix(pr.claimKey, "custom_property:")
+			sel.CustomProperties[propName] = pr.literal
+		}
+	}
+
+	if !hasSub {
+		if sel.Org == "" && sel.OwnerID == 0 && sel.Repo == "" && sel.RepoID == 0 && sel.RepoPattern == "" && sel.WorkflowRef == "" {
+			sel.IsOpenSubject = true
+		} else if sel.Repo == "" && sel.RepoID == 0 && sel.RepoPattern == "" && sel.WorkflowRef == "" {
+			sel.IsOrgWildcard = true
+		}
+		if sel.Environment == "" && sel.Ref == "" && sel.WorkflowRef == "" && len(sel.CustomProperties) == 0 {
+			sel.IsBranchWildcard = true
+		}
+	}
+	return sel
+}
+
+func mergeSelector(dst *policy.TargetSelector, src policy.TargetSelector) {
+	if src.Org != "" {
+		dst.Org = src.Org
+	}
+	if src.OwnerID > 0 {
+		dst.OwnerID = src.OwnerID
+	}
+	if src.Repo != "" {
+		dst.Repo = src.Repo
+	}
+	if src.RepoPattern != "" {
+		dst.RepoPattern = src.RepoPattern
+	}
+	if src.RepoID > 0 {
+		dst.RepoID = src.RepoID
+	}
+	if src.Environment != "" {
+		dst.Environment = src.Environment
+	}
+	if src.Ref != "" {
+		dst.Ref = src.Ref
+	}
+	if src.WorkflowRef != "" {
+		dst.WorkflowRef = src.WorkflowRef
+	}
+	if src.AllowsPullRequest {
+		dst.AllowsPullRequest = true
+	}
+	if src.ExpectsImmutableSub != nil {
+		dst.ExpectsImmutableSub = src.ExpectsImmutableSub
+	}
+	if src.HasImmutableIDPin {
+		dst.HasImmutableIDPin = true
+	}
+	dst.IsOpenSubject = dst.IsOpenSubject || src.IsOpenSubject
+	dst.IsUnanchoredOrgPrefix = dst.IsUnanchoredOrgPrefix || src.IsUnanchoredOrgPrefix
+	dst.IsOrgWildcard = dst.IsOrgWildcard || src.IsOrgWildcard
+	dst.IsUnanchoredRepoPrefix = dst.IsUnanchoredRepoPrefix || src.IsUnanchoredRepoPrefix
+	dst.IsBranchWildcard = dst.IsBranchWildcard || src.IsBranchWildcard
+	for k, v := range src.CustomProperties {
+		if dst.CustomProperties == nil {
+			dst.CustomProperties = make(map[string]string)
+		}
+		dst.CustomProperties[k] = v
+	}
+}
