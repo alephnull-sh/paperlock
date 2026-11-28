@@ -9,6 +9,7 @@ import (
 
 	"github.com/alephnull-sh/paperlock/internal/domain"
 	"github.com/alephnull-sh/paperlock/internal/output"
+	githubprovider "github.com/alephnull-sh/paperlock/internal/providers/github"
 	"github.com/alephnull-sh/paperlock/internal/resolver"
 	"github.com/alephnull-sh/paperlock/internal/secureio"
 	"github.com/spf13/cobra"
@@ -40,6 +41,8 @@ func NewRootCmd(stdout, stderr io.Writer) *cobra.Command {
 
 	root.AddCommand(
 		newVersionCmd(stdout),
+		newCheckCmd(stdout),
+		newCollectCmd(stdout, stderr),
 		newScanCmd(stdout),
 	)
 	return root
@@ -56,8 +59,11 @@ func newVersionCmd(stdout io.Writer) *cobra.Command {
 }
 
 type scanFlags struct {
+	cloud            cloudFlags
 	cloudBundle      string
 	githubBundle     string
+	githubToken      string
+	githubAPIURL     string
 	expectedOrgs     []string
 	failOnBroadTrust bool
 	format           string
@@ -68,14 +74,17 @@ func newScanCmd(stdout io.Writer) *cobra.Command {
 	var f scanFlags
 	cmd := &cobra.Command{
 		Use:   "scan",
-		Short: "Evaluate cloud OIDC trust policies against GitHub control-plane governance",
+		Short: "Evaluate live or bundled cloud OIDC trust policies against live or bundled GitHub governance",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runScan(stdout, f)
+			return runScan(cmd, stdout, f)
 		},
 	}
 
+	f.cloud.bind(cmd)
 	cmd.Flags().StringVar(&f.cloudBundle, "cloud-bundle", "", "Path to decoupled cloud trust bundle JSON (paperlock.cloud-bundle.v1)")
 	cmd.Flags().StringVar(&f.githubBundle, "github-bundle", "", "Path to decoupled GitHub governance bundle JSON (paperlock.vcs-bundle.v1)")
+	cmd.Flags().StringVar(&f.githubToken, "github-token", "", "GitHub token override when querying live GitHub governance")
+	cmd.Flags().StringVar(&f.githubAPIURL, "github-api-url", "", "GitHub REST API base URL (defaults to https://api.github.com)")
 	cmd.Flags().StringSliceVar(&f.expectedOrgs, "expected-org", nil, "Trusted GitHub organization login(s); external orgs trigger foreign-trust")
 	cmd.Flags().BoolVar(&f.failOnBroadTrust, "fail-on-broad-trust", false, "Fail CI gate (exit 1) on intentionally wide branch/repo wildcards")
 	cmd.Flags().StringVar(&f.format, "format", "terminal", "Stdout output format: terminal or json")
@@ -83,33 +92,62 @@ func newScanCmd(stdout io.Writer) *cobra.Command {
 	return cmd
 }
 
-func runScan(stdout io.Writer, f scanFlags) error {
-	if f.cloudBundle == "" || f.githubBundle == "" {
-		return errors.New("milestone 1 requires --cloud-bundle and --github-bundle (live API collectors land in milestone 2)")
-	}
+func runScan(cmd *cobra.Command, stdout io.Writer, f scanFlags) error {
 	if f.format != "terminal" && f.format != "json" {
 		return fmt.Errorf("unsupported --format %q (expected terminal or json)", f.format)
 	}
-
-	rawCloud, err := os.ReadFile(f.cloudBundle)
-	if err != nil {
-		return fmt.Errorf("read cloud bundle: %w", err)
+	if f.cloudBundle != "" && f.cloud.hasAny() {
+		return errors.New("cannot combine --cloud-bundle with live cloud flags (--aws, --azure, --gcp-project)")
 	}
-	var cb domain.CloudBundle
-	if err := json.Unmarshal(rawCloud, &cb); err != nil {
-		return fmt.Errorf("decode cloud bundle %s: %w", f.cloudBundle, err)
+	if f.cloudBundle == "" && !f.cloud.hasAny() {
+		return errors.New("specify a cloud input: --cloud-bundle <file> or live flags (--aws, --azure, --azure-subscription, --gcp-project)")
 	}
 
-	rawGH, err := os.ReadFile(f.githubBundle)
-	if err != nil {
-		return fmt.Errorf("read github bundle: %w", err)
+	ctx := cmd.Context()
+	var identities []domain.CloudIdentity
+
+	if f.cloudBundle != "" {
+		rawCloud, err := os.ReadFile(f.cloudBundle)
+		if err != nil {
+			return fmt.Errorf("read cloud bundle: %w", err)
+		}
+		var cb domain.CloudBundle
+		if err := json.Unmarshal(rawCloud, &cb); err != nil {
+			return fmt.Errorf("decode cloud bundle %s: %w", f.cloudBundle, err)
+		}
+		identities = cb.Identities
+	} else {
+		var err error
+		identities, err = f.cloud.collectAll(ctx)
+		if err != nil {
+			return err
+		}
 	}
+
 	var ghSnap domain.GitHubSnapshot
-	if err := json.Unmarshal(rawGH, &ghSnap); err != nil {
-		return fmt.Errorf("decode github bundle %s: %w", f.githubBundle, err)
+	if f.githubBundle != "" {
+		rawGH, err := os.ReadFile(f.githubBundle)
+		if err != nil {
+			return fmt.Errorf("read github bundle: %w", err)
+		}
+		if err := json.Unmarshal(rawGH, &ghSnap); err != nil {
+			return fmt.Errorf("decode github bundle %s: %w", f.githubBundle, err)
+		}
+	} else {
+		plan := resolver.ExtractTargetPlan(identities)
+		ghCol := githubprovider.NewCollector(githubprovider.Config{
+			Token:     f.githubToken,
+			BaseURL:   f.githubAPIURL,
+			UserAgent: "paperlock/" + Version,
+		})
+		var err error
+		ghSnap, err = ghCol.Collect(ctx, plan, false)
+		if err != nil {
+			return err
+		}
 	}
 
-	rep, err := resolver.Evaluate(cb.Identities, ghSnap, resolver.Options{
+	rep, err := resolver.Evaluate(identities, ghSnap, resolver.Options{
 		ExpectedOrgs:     f.expectedOrgs,
 		FailOnBroadTrust: f.failOnBroadTrust,
 	})
