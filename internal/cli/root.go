@@ -11,6 +11,7 @@ import (
 	"github.com/alephnull-sh/paperlock/internal/domain"
 	"github.com/alephnull-sh/paperlock/internal/output"
 	githubprovider "github.com/alephnull-sh/paperlock/internal/providers/github"
+	"github.com/alephnull-sh/paperlock/internal/redact"
 	"github.com/alephnull-sh/paperlock/internal/resolver"
 	"github.com/alephnull-sh/paperlock/internal/secureio"
 	"github.com/spf13/cobra"
@@ -42,9 +43,12 @@ func NewRootCmd(stdout, stderr io.Writer) *cobra.Command {
 
 	root.AddCommand(
 		newVersionCmd(stdout),
+		newSetupCmd(stdout),
 		newCheckCmd(stdout),
 		newCollectCmd(stdout, stderr),
 		newScanCmd(stdout),
+		newInspectCmd(stdout),
+		newDiffCmd(stdout),
 	)
 	return root
 }
@@ -68,8 +72,13 @@ type scanFlags struct {
 	githubAPIURL     string
 	expectedOrgs     []string
 	failOnBroadTrust bool
+	redactEnabled    bool
+	redactKeyFile    string
 	format           string
 	jsonOut          string
+	sarifOut         string
+	htmlOut          string
+	summaryOut       string
 }
 
 func newScanCmd(stdout io.Writer) *cobra.Command {
@@ -90,14 +99,21 @@ func newScanCmd(stdout io.Writer) *cobra.Command {
 	cmd.Flags().StringVar(&f.githubAPIURL, "github-api-url", "", "GitHub REST API base URL (defaults to https://api.github.com)")
 	cmd.Flags().StringSliceVar(&f.expectedOrgs, "expected-org", nil, "Trusted GitHub organization login(s); external orgs trigger foreign-trust")
 	cmd.Flags().BoolVar(&f.failOnBroadTrust, "fail-on-broad-trust", false, "Fail CI gate (exit 1) on intentionally wide branch/repo wildcards")
-	cmd.Flags().StringVar(&f.format, "format", "terminal", "Stdout output format: terminal or json")
+	cmd.Flags().BoolVar(&f.redactEnabled, "redact", false, "Pseudonymize account IDs, role ARNs, app/project IDs, and org/repo names via HMAC-SHA256")
+	cmd.Flags().StringVar(&f.redactKeyFile, "redact-key-file", "", "Optional 0600 key file for deterministic --redact output across runs")
+	cmd.Flags().StringVar(&f.format, "format", "terminal", "Stdout output format: terminal, json, sarif, or markdown")
 	cmd.Flags().StringVar(&f.jsonOut, "json-out", "", "Optional file path to write paperlock.report.v1 JSON (0600 permissions)")
+	cmd.Flags().StringVar(&f.sarifOut, "sarif-out", "", "Optional file path to write SARIF 2.1.0 report (0600 permissions)")
+	cmd.Flags().StringVar(&f.htmlOut, "html-out", "", "Optional file path to write self-contained static HTML report (0600 permissions)")
+	cmd.Flags().StringVar(&f.summaryOut, "summary-out", "", "Optional file path to write GitHub Step Summary Markdown")
 	return cmd
 }
 
 func runScan(cmd *cobra.Command, stdout io.Writer, f scanFlags) error {
-	if f.format != "terminal" && f.format != "json" {
-		return fmt.Errorf("unsupported --format %q (expected terminal or json)", f.format)
+	switch f.format {
+	case "terminal", "json", "sarif", "markdown":
+	default:
+		return fmt.Errorf("unsupported --format %q (expected terminal, json, sarif, or markdown)", f.format)
 	}
 
 	sources := 0
@@ -176,6 +192,14 @@ func runScan(cmd *cobra.Command, stdout io.Writer, f scanFlags) error {
 		return err
 	}
 
+	if f.redactEnabled || f.redactKeyFile != "" {
+		red, err := redact.LoadOrCreateKey(f.redactKeyFile)
+		if err != nil {
+			return err
+		}
+		rep = red.RedactReport(rep)
+	}
+
 	if f.jsonOut != "" {
 		encoded, err := json.MarshalIndent(rep, "", "  ")
 		if err != nil {
@@ -187,11 +211,50 @@ func runScan(cmd *cobra.Command, stdout io.Writer, f scanFlags) error {
 		}
 	}
 
+	if f.sarifOut != "" {
+		sarifBytes, err := output.MarshalSARIF(rep, Version)
+		if err != nil {
+			return err
+		}
+		if err := secureio.WriteFileAtomic(f.sarifOut, sarifBytes); err != nil {
+			return err
+		}
+	}
+
+	if f.htmlOut != "" {
+		htmlBytes, err := output.MarshalHTML(rep)
+		if err != nil {
+			return err
+		}
+		if err := secureio.WriteFileAtomic(f.htmlOut, htmlBytes); err != nil {
+			return err
+		}
+	}
+
+	if f.summaryOut != "" {
+		mdBytes := output.RenderMarkdownSummary(rep)
+		if err := secureio.WriteFileAtomic(f.summaryOut, mdBytes); err != nil {
+			return err
+		}
+	}
+
 	switch f.format {
 	case "json":
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(rep); err != nil {
+			return err
+		}
+	case "sarif":
+		sarifBytes, err := output.MarshalSARIF(rep, Version)
+		if err != nil {
+			return err
+		}
+		if _, err := stdout.Write(sarifBytes); err != nil {
+			return err
+		}
+	case "markdown":
+		if _, err := stdout.Write(output.RenderMarkdownSummary(rep)); err != nil {
 			return err
 		}
 	default:

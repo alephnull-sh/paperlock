@@ -261,7 +261,11 @@ func constraintsToSelector(cs []claimConstraint) policy.TargetSelector {
 			if c.val == "pull_request" {
 				sel.AllowsPullRequest = true
 			}
-		case "aud", "iss", "runner_environment", "actor", "ref_type":
+		case "ref_protected":
+			if strings.EqualFold(c.val, "true") {
+				sel.IsBranchWildcard = false
+			}
+		case "aud", "iss", "runner_environment", "actor", "ref_type", "repository_visibility":
 		default:
 			if sel.CustomProperties == nil {
 				sel.CustomProperties = make(map[string]string)

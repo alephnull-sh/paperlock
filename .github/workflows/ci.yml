@@ -25,6 +25,56 @@ jobs:
         run: make validate
       - name: Reachable vulnerability check
         run: make vuln
+      - name: Smoke-test composite GitHub Action
+        uses: ./
+        with:
+          candidate: testdata/tfplan-candidate.json
+          github-bundle: testdata/github-bundle.json
+          expected-org: acme
+          redact: "true"
+          fail-on-findings: "false"
+
+  oidc-ground-truth:
+    name: live-github-oidc-ground-truth
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Verify live token.actions.githubusercontent.com JWT claim structure
+        env:
+          EXPECTED_REPO: ${{ github.repository }}
+          EXPECTED_REPO_ID: ${{ github.repository_id }}
+          EXPECTED_OWNER_ID: ${{ github.repository_owner_id }}
+        run: |
+          set -euo pipefail
+          RAW_JSON="$(curl -fsSL -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=paperlock-ground-truth-check")"
+          python3 - "${RAW_JSON}" <<'PY'
+          import base64, json, os, sys
+          jwt_str = json.loads(sys.argv[1])["value"]
+          payload_b64 = jwt_str.split(".")[1]
+          payload_b64 += "=" * (-len(payload_b64) % 4)
+          claims = json.loads(base64.urlsafe_b64decode(payload_b64))
+          # Print ONLY non-sensitive claim schema & subject format (never token/jti/sig)
+          safe_keys = sorted(claims.keys())
+          print("Minted claim keys:", safe_keys)
+          print("Issuer:", claims.get("iss"))
+          print("Audience:", claims.get("aud"))
+          print("Subject:", claims.get("sub"))
+          print("Repository IDs:", claims.get("repository_owner_id"), claims.get("repository_id"))
+          assert claims["iss"] == "https://token.actions.githubusercontent.com"
+          assert claims["aud"] == "paperlock-ground-truth-check"
+          assert str(claims["repository"]) == os.environ["EXPECTED_REPO"]
+          assert str(claims["repository_id"]) == os.environ["EXPECTED_REPO_ID"]
+          assert str(claims["repository_owner_id"]) == os.environ["EXPECTED_OWNER_ID"]
+          assert claims["sub"].startswith("repo:")
+          PY
 
   windows:
     runs-on: windows-latest

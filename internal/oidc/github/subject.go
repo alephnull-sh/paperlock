@@ -10,21 +10,23 @@ import (
 
 // ReservedClaims cannot be shadowed by organization repository custom properties.
 var reservedClaims = map[string]struct{}{
-	"iss":                 {},
-	"sub":                 {},
-	"aud":                 {},
-	"repository":          {},
-	"repository_id":       {},
-	"repository_owner":    {},
-	"repository_owner_id": {},
-	"ref":                 {},
-	"ref_type":            {},
-	"environment":         {},
-	"event_name":          {},
-	"job_workflow_ref":    {},
-	"workflow_ref":        {},
-	"runner_environment":  {},
-	"actor":               {},
+	"iss":                   {},
+	"sub":                   {},
+	"aud":                   {},
+	"repository":            {},
+	"repository_id":         {},
+	"repository_owner":      {},
+	"repository_owner_id":   {},
+	"ref":                   {},
+	"ref_type":              {},
+	"ref_protected":         {},
+	"repository_visibility": {},
+	"environment":           {},
+	"event_name":            {},
+	"job_workflow_ref":      {},
+	"workflow_ref":          {},
+	"runner_environment":    {},
+	"actor":                 {},
 }
 
 // SubjectMode controls whether token synthesis uses the repo's actual resolved
@@ -136,18 +138,39 @@ func SynthesizeToken(p TokenParams) domain.ClaimBag {
 	ownerIDStr := strconv.FormatInt(p.OwnerID, 10)
 	repoIDStr := strconv.FormatInt(p.RepoID, 10)
 
+	visibility := "private"
+	refProtected := "false"
+	if p.RepoGov != nil {
+		if !p.RepoGov.Private {
+			visibility = "public"
+		}
+		if strings.HasPrefix(ref, "refs/heads/") {
+			brEv := p.RepoGov.ResolveBranchProtection(strings.TrimPrefix(ref, "refs/heads/"))
+			if brEv.IsVerified() && brEv.Value.Protected {
+				refProtected = "true"
+			}
+		} else if strings.HasPrefix(ref, "refs/tags/") {
+			tgEv := p.RepoGov.ResolveTagProtection(strings.TrimPrefix(ref, "refs/tags/"))
+			if tgEv.IsVerified() && tgEv.Value.Protected {
+				refProtected = "true"
+			}
+		}
+	}
+
 	claims := map[string]any{
-		"repository":          fullRepo,
-		"repository_owner":    p.Owner,
-		"repository_id":       repoIDStr,
-		"repository_owner_id": ownerIDStr,
-		"ref":                 ref,
-		"ref_type":            refType,
-		"event_name":          eventName,
-		"job_workflow_ref":    jobWorkflowRef,
-		"workflow_ref":        jobWorkflowRef,
-		"runner_environment":  runnerEnv,
-		"actor":               "paperlock-probe",
+		"repository":            fullRepo,
+		"repository_owner":      p.Owner,
+		"repository_id":         repoIDStr,
+		"repository_owner_id":   ownerIDStr,
+		"repository_visibility": visibility,
+		"ref":                   ref,
+		"ref_type":              refType,
+		"ref_protected":         refProtected,
+		"event_name":            eventName,
+		"job_workflow_ref":      jobWorkflowRef,
+		"workflow_ref":          jobWorkflowRef,
+		"runner_environment":    runnerEnv,
+		"actor":                 "paperlock-probe",
 	}
 	// Crucial GitHub OIDC behavior: `environment` is omitted entirely when a
 	// workflow job does not target an environment.

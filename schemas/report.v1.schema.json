@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/alephnull-sh/paperlock/schemas/report.v1.schema.json",
+  "title": "paperlock.report.v1",
+  "description": "Cross-plane CI/CD <-> Cloud OIDC verification report produced by paperlock",
+  "type": "object",
+  "required": ["schema_version", "generated_at", "summary", "results", "exit_code"],
+  "properties": {
+    "schema_version": {
+      "const": "paperlock.report.v1"
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "exit_code": {
+      "type": "integer",
+      "enum": [0, 1, 2]
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "total_identities",
+        "verified_identities",
+        "paper_lock_count",
+        "foreign_trust_count",
+        "exposed_broad_trust_count",
+        "benign_broad_trust_count",
+        "unverified_count",
+        "gated_findings_count",
+        "referenced_repo_count"
+      ],
+      "properties": {
+        "total_identities": { "type": "integer", "minimum": 0 },
+        "verified_identities": { "type": "integer", "minimum": 0 },
+        "paper_lock_count": { "type": "integer", "minimum": 0 },
+        "foreign_trust_count": { "type": "integer", "minimum": 0 },
+        "exposed_broad_trust_count": { "type": "integer", "minimum": 0 },
+        "benign_broad_trust_count": { "type": "integer", "minimum": 0 },
+        "unverified_count": { "type": "integer", "minimum": 0 },
+        "gated_findings_count": { "type": "integer", "minimum": 0 },
+        "referenced_repo_count": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "results": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["identity", "worst_class", "worst_tier", "gated", "findings"],
+        "properties": {
+          "identity": { "type": "object" },
+          "worst_class": {
+            "type": "string",
+            "enum": ["paper-lock", "foreign-trust", "broad-trust", "unverified", "verified"]
+          },
+          "worst_tier": {
+            "type": "string",
+            "enum": [
+              "internet-reachable",
+              "any-org-repo",
+              "single-writer-unreviewed",
+              "reviewed-gate",
+              "orphaned-trust",
+              "claim-drift",
+              "unverified"
+            ]
+          },
+          "gated": { "type": "boolean" },
+          "findings": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["identity_id", "provider", "rule_id", "class", "tier", "severity", "defect", "gated", "summary"],
+              "properties": {
+                "identity_id": { "type": "string" },
+                "identity_name": { "type": "string" },
+                "provider": { "type": "string", "enum": ["aws", "azure", "gcp"] },
+                "rule_id": { "type": "string" },
+                "class": {
+                  "type": "string",
+                  "enum": ["paper-lock", "foreign-trust", "broad-trust", "unverified", "verified"]
+                },
+                "tier": { "type": "string" },
+                "severity": {
+                  "type": "string",
+                  "enum": ["critical", "high", "medium", "low", "info"]
+                },
+                "defect": { "type": "string" },
+                "gated": { "type": "boolean" },
+                "target_repo": { "type": "string" },
+                "target_scope": { "type": "string" },
+                "summary": { "type": "string" },
+                "remediation": { "type": "string" },
+                "source_location": { "type": "string" },
+                "witness": { "type": "object" }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

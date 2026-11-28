@@ -450,3 +450,63 @@ func TestEvaluate_UnverifiedOnlyReturnsExitCode2(t *testing.T) {
 		t.Fatalf("expected ExitCode=2 when no gated findings exist but verification is incomplete, got %d", rep.ExitCode)
 	}
 }
+
+func TestEvaluate_RefProtectedClaimPaperLock(t *testing.T) {
+	// GitHub sets `ref_protected: "true"` in OIDC JWTs whenever ANY branch rule
+	// matches — even if that rule only blocks deletion and requires 0 reviews!
+	snapshot := domain.GitHubSnapshot{
+		Repos: map[string]domain.Evidence[domain.RepoGovernance]{
+			"acme/app": domain.Verified(domain.RepoGovernance{
+				Owner:               "acme",
+				Name:                "app",
+				FullName:            "acme/app",
+				ID:                  5001,
+				OwnerID:             98123,
+				Private:             true,
+				DefaultBranch:       "main",
+				OIDCSubjectTemplate: domain.Verified(domain.OIDCSubjectCustomization{UseDefault: true}),
+				Branches: map[string]domain.Evidence[domain.RefProtection]{
+					"main": domain.Verified(domain.RefProtection{
+						Protected:                true,
+						RequiresPullRequest:      false,
+						RequiredApprovingReviews: 0,
+						BlocksDeletions:          true,
+					}),
+				},
+			}),
+		},
+	}
+
+	ids := []domain.CloudIdentity{
+		{
+			Provider: domain.ProviderGCP,
+			ID:       "gcp:sa/deploy@prod.iam.gserviceaccount.com",
+			Name:     "deploy",
+			GCP: &domain.GCPWorkloadTrust{
+				ProjectID:     "prod",
+				ProjectNumber: "111",
+				PoolID:        "pool",
+				ProviderID:    "prov",
+				IssuerURI:     domain.GitHubActionsIssuer,
+				AttributeMap: map[string]string{
+					"google.subject": "assertion.sub",
+				},
+				Condition: "assertion.repository == 'acme/app' && assertion.ref_protected == 'true'",
+				Bindings: []domain.GCPIAMBinding{
+					{
+						Role:   "roles/iam.workloadIdentityUser",
+						Member: "principalSet://iam.googleapis.com/projects/111/locations/global/workloadIdentityPools/pool/*",
+					},
+				},
+			},
+		},
+	}
+
+	rep, err := Evaluate(ids, snapshot, Options{})
+	if err != nil {
+		t.Fatalf("Evaluate failed: %v", err)
+	}
+	if rep.ExitCode != 1 || rep.Summary.PaperLockCount != 1 {
+		t.Fatalf("expected ref_protected=='true' on 0-review branch to be caught as Paper Lock, got %+v", rep.Summary)
+	}
+}

@@ -1,0 +1,141 @@
+name: paperlock
+description: Verify whether the GitHub governance behind your AWS, Azure, and GCP OIDC trust policies actually holds
+author: alephnull-sh
+
+branding:
+  icon: lock
+  color: gray-dark
+
+inputs:
+  candidate:
+    description: Candidate Terraform plan JSON (terraform show -json) or policy file/directory
+    required: false
+    default: ""
+  cloud-bundle:
+    description: Optional decoupled cloud trust bundle JSON (paperlock.cloud-bundle.v1)
+    required: false
+    default: ""
+  github-bundle:
+    description: Optional decoupled GitHub governance bundle JSON (paperlock.vcs-bundle.v1)
+    required: false
+    default: ""
+  github-token:
+    description: Read-only GitHub token used when querying live GitHub governance
+    required: false
+    default: ${{ github.token }}
+  expected-org:
+    description: Comma-separated trusted GitHub organization login(s)
+    required: false
+    default: ""
+  fail-on-broad-trust:
+    description: Set to 'true' to fail on intentionally wide branch/repo wildcards
+    required: false
+    default: "false"
+  redact:
+    description: Set to 'true' to HMAC-redact identifiers in emitted artifacts
+    required: false
+    default: "false"
+  json-out:
+    description: Output path for paperlock.report.v1 JSON
+    required: false
+    default: paperlock-report.json
+  sarif-out:
+    description: Output path for SARIF 2.1.0 report
+    required: false
+    default: paperlock.sarif
+  fail-on-findings:
+    description: Exit non-zero when gated findings (exit 1) or unverified gates (exit 2) occur
+    required: false
+    default: "true"
+
+outputs:
+  exit-code:
+    description: Numeric exit code returned by paperlock scan (0, 1, or 2)
+    value: ${{ steps.scan.outputs.exit_code }}
+  json-path:
+    description: Path to generated paperlock.report.v1 JSON report
+    value: ${{ inputs.json-out }}
+  sarif-path:
+    description: Path to generated SARIF 2.1.0 report
+    value: ${{ inputs.sarif-out }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Go
+      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      with:
+        go-version-file: ${{ github.action_path }}/go.mod
+
+    - name: Build paperlock
+      shell: bash
+      env:
+        ACTION_DIR: ${{ github.action_path }}
+        CGO_ENABLED: "0"
+      run: |
+        set -euo pipefail
+        BIN_DIR="$(mktemp -d)"
+        go -C "${ACTION_DIR}" build -trimpath -o "${BIN_DIR}/paperlock" ./cmd/paperlock
+        echo "PAPERLOCK_BIN=${BIN_DIR}/paperlock" >> "${GITHUB_ENV}"
+
+    - name: Run paperlock scan
+      id: scan
+      shell: bash
+      env:
+        INPUT_CANDIDATE: ${{ inputs.candidate }}
+        INPUT_CLOUD_BUNDLE: ${{ inputs.cloud-bundle }}
+        INPUT_GITHUB_BUNDLE: ${{ inputs.github-bundle }}
+        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
+        INPUT_EXPECTED_ORG: ${{ inputs.expected-org }}
+        INPUT_FAIL_ON_BROAD: ${{ inputs.fail-on-broad-trust }}
+        INPUT_REDACT: ${{ inputs.redact }}
+        INPUT_JSON_OUT: ${{ inputs.json-out }}
+        INPUT_SARIF_OUT: ${{ inputs.sarif-out }}
+        INPUT_FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
+      run: |
+        set -uo pipefail
+        args=("scan")
+        if [[ -n "${INPUT_CANDIDATE}" ]]; then
+          args+=("--candidate" "${INPUT_CANDIDATE}")
+        fi
+        if [[ -n "${INPUT_CLOUD_BUNDLE}" ]]; then
+          args+=("--cloud-bundle" "${INPUT_CLOUD_BUNDLE}")
+        fi
+        if [[ -n "${INPUT_GITHUB_BUNDLE}" ]]; then
+          args+=("--github-bundle" "${INPUT_GITHUB_BUNDLE}")
+        fi
+        if [[ -n "${INPUT_GITHUB_TOKEN}" ]]; then
+          args+=("--github-token" "${INPUT_GITHUB_TOKEN}")
+        fi
+        if [[ -n "${INPUT_EXPECTED_ORG}" ]]; then
+          args+=("--expected-org" "${INPUT_EXPECTED_ORG}")
+        fi
+        if [[ "${INPUT_FAIL_ON_BROAD}" == "true" ]]; then
+          args+=("--fail-on-broad-trust")
+        fi
+        if [[ "${INPUT_REDACT}" == "true" ]]; then
+          args+=("--redact")
+        fi
+        if [[ -n "${INPUT_JSON_OUT}" ]]; then
+          args+=("--json-out" "${INPUT_JSON_OUT}")
+        fi
+        if [[ -n "${INPUT_SARIF_OUT}" ]]; then
+          args+=("--sarif-out" "${INPUT_SARIF_OUT}")
+        fi
+
+        SUMMARY_TMP="$(mktemp)"
+        args+=("--summary-out" "${SUMMARY_TMP}")
+
+        rc=0
+        "${PAPERLOCK_BIN}" "${args[@]}" || rc=$?
+        echo "exit_code=${rc}" >> "${GITHUB_OUTPUT}"
+
+        if [[ -s "${SUMMARY_TMP}" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+          cat "${SUMMARY_TMP}" >> "${GITHUB_STEP_SUMMARY}"
+        fi
+        rm -f "${SUMMARY_TMP}"
+
+        if [[ "${INPUT_FAIL_ON_FINDINGS}" == "true" && "${rc}" -ne 0 ]]; then
+          exit "${rc}"
+        fi
+        exit 0
