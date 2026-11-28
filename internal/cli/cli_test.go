@@ -155,3 +155,32 @@ func TestCheckAndCollectGitHubAndLiveScan(t *testing.T) {
 		t.Fatalf("expected hollow prod env paper-lock in live GitHub scan:\n%s", scanOut.String())
 	}
 }
+
+func TestScanTerraformCandidateGate(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	cmd := NewRootCmd(&stdout, &stderr)
+	cmd.SetArgs([]string{
+		"scan",
+		"--candidate", filepath.Join("..", "..", "testdata", "tfplan-candidate.json"),
+		"--github-bundle", filepath.Join("..", "..", "testdata", "github-bundle.json"),
+		"--expected-org", "acme",
+	})
+
+	err := cmd.Execute()
+	var exitErr *ExitError
+	if !errors.As(err, &exitErr) || exitErr.Code != 1 {
+		t.Fatalf("expected ExitError{Code: 1} on Terraform plan candidate, got err=%v stderr=%s", err, stderr.String())
+	}
+
+	out := stdout.String()
+	// Must include exact Terraform resource address provenance!
+	if !strings.Contains(out, "tfplan-candidate.json#module.iam.aws_iam_role.prod_deploy") {
+		t.Fatalf("expected Terraform module resource address in output:\n%s", out)
+	}
+	if !strings.Contains(out, "tfplan-candidate.json#azuread_application_flexible_federated_identity_credential.payments_main") {
+		t.Fatalf("expected Terraform Azure FFIC resource address in output:\n%s", out)
+	}
+	if !strings.Contains(out, "tfplan-candidate.json#google_iam_workload_identity_pool_provider.github_prov") {
+		t.Fatalf("expected Terraform GCP WIF resource address in output:\n%s", out)
+	}
+}

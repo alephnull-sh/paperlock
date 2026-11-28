@@ -1,0 +1,146 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.11.0",
+  "planned_values": {
+    "root_module": {
+      "resources": [
+        {
+          "address": "google_iam_workload_identity_pool_provider.github_prov",
+          "mode": "managed",
+          "type": "google_iam_workload_identity_pool_provider",
+          "name": "github_prov",
+          "values": {
+            "project": "prod-42",
+            "workload_identity_pool_id": "github-pool",
+            "workload_identity_pool_provider_id": "github-prov",
+            "disabled": false,
+            "attribute_mapping": {
+              "google.subject": "assertion.sub",
+              "attribute.repository": "assertion.repository"
+            },
+            "attribute_condition": "assertion.repository_owner == 'acme'",
+            "oidc": [
+              {
+                "issuer_uri": "https://token.actions.githubusercontent.com",
+                "allowed_audiences": []
+              }
+            ]
+          }
+        }
+      ],
+      "child_modules": [
+        {
+          "resources": [
+            {
+              "address": "module.iam.aws_iam_role.prod_deploy",
+              "mode": "managed",
+              "type": "aws_iam_role",
+              "name": "prod_deploy",
+              "values": {
+                "name": "prod-terraform-deploy",
+                "assume_role_policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Federated\":\"arn:aws:iam::111122223333:oidc-provider/token.actions.githubusercontent.com\"},\"Action\":\"sts:AssumeRoleWithWebIdentity\",\"Condition\":{\"StringEquals\":{\"token.actions.githubusercontent.com:aud\":\"sts.amazonaws.com\",\"token.actions.githubusercontent.com:sub\":\"repo:acme/infra:environment:prod\"}}}]}"
+              }
+            },
+            {
+              "address": "module.iam.aws_iam_role_policy_attachment.prod_admin",
+              "mode": "managed",
+              "type": "aws_iam_role_policy_attachment",
+              "name": "prod_admin",
+              "values": {
+                "role": "prod-terraform-deploy",
+                "policy_arn": "arn:aws:iam::aws:policy/AdministratorAccess"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "resource_changes": [
+    {
+      "address": "module.iam.aws_iam_role.prod_deploy",
+      "mode": "managed",
+      "type": "aws_iam_role",
+      "name": "prod_deploy",
+      "change": {
+        "actions": ["create"],
+        "after": {
+          "name": "prod-terraform-deploy",
+          "assume_role_policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Federated\":\"arn:aws:iam::111122223333:oidc-provider/token.actions.githubusercontent.com\"},\"Action\":\"sts:AssumeRoleWithWebIdentity\",\"Condition\":{\"StringEquals\":{\"token.actions.githubusercontent.com:aud\":\"sts.amazonaws.com\",\"token.actions.githubusercontent.com:sub\":\"repo:acme/infra:environment:prod\"}}}]}"
+        },
+        "after_unknown": {
+          "arn": true,
+          "id": true
+        }
+      }
+    },
+    {
+      "address": "azuread_application_flexible_federated_identity_credential.payments_main",
+      "mode": "managed",
+      "type": "azuread_application_flexible_federated_identity_credential",
+      "name": "payments_main",
+      "change": {
+        "actions": ["create"],
+        "after": {
+          "application_id": "/applications/00000000-1111-2222-3333-444444444444",
+          "display_name": "payments-main-ffic",
+          "issuer": "https://token.actions.githubusercontent.com",
+          "claims_matching_expression": "claims['sub'] eq 'repo:acme/payments:ref:refs/heads/main'",
+          "audiences": ["api://AzureADTokenExchange"]
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "azapi_resource.uami_ffic",
+      "mode": "managed",
+      "type": "azapi_resource",
+      "name": "uami_ffic",
+      "change": {
+        "actions": ["create"],
+        "after": {
+          "type": "Microsoft.ManagedIdentity/userAssignedIdentities/federatedIdentityCredentials@2025-01-31-preview",
+          "name": "uami-flex-cred",
+          "parent_id": "/subscriptions/sub-1/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-infra",
+          "body": {
+            "properties": {
+              "issuer": "https://token.actions.githubusercontent.com",
+              "audiences": ["api://AzureADTokenExchange"],
+              "claimsMatchingExpression": {
+                "value": "claims['sub'] matches 'repo:acme/infra:ref:refs/heads/*'",
+                "languageVersion": 1
+              }
+            }
+          }
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "google_service_account_iam_member.public_sdk_wif",
+      "mode": "managed",
+      "type": "google_service_account_iam_member",
+      "name": "public_sdk_wif",
+      "change": {
+        "actions": ["create"],
+        "after": {
+          "service_account_id": "projects/prod-42/serviceAccounts/ci-release@prod-42.iam.gserviceaccount.com",
+          "role": "roles/iam.workloadIdentityUser",
+          "member": "principalSet://iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/github-pool/attribute.repository/acme/public-sdk"
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "aws_iam_role.deleted_legacy_open_role",
+      "mode": "managed",
+      "type": "aws_iam_role",
+      "name": "deleted_legacy_open_role",
+      "change": {
+        "actions": ["delete"],
+        "after": null,
+        "after_unknown": {}
+      }
+    }
+  ]
+}

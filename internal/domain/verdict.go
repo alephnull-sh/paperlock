@@ -69,6 +69,7 @@ const (
 	DefectOrphanedArchivedRepo    DefectCode = "orphaned-archived-repo"
 	DefectInsufficientGitHubPerms DefectCode = "insufficient-github-permissions"
 	DefectUnsupportedExpression   DefectCode = "unsupported-policy-expression"
+	DefectUncomputedCandidate     DefectCode = "uncomputed-candidate-policy"
 	DefectNone                    DefectCode = "none"
 )
 

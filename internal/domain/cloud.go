@@ -38,16 +38,17 @@ type CloudBundle struct {
 // Azure Entra Application or ARM User-Assigned Managed Identity, or GCP
 // Service Account / IAM principal target) federated with an OIDC issuer.
 type CloudIdentity struct {
-	Provider       CloudProvider     `json:"provider"`
-	ID             string            `json:"id"`
-	Name           string            `json:"name"`
-	AccountScope   string            `json:"account_scope,omitempty"`
-	Kind           string            `json:"kind,omitempty"`
-	Privilege      PrivilegeTier     `json:"privilege,omitempty"`
-	SourceLocation string            `json:"source_location,omitempty"`
-	AWS            *AWSRoleTrust     `json:"aws,omitempty"`
-	Azure          *AzureTrustSpec   `json:"azure,omitempty"`
-	GCP            *GCPWorkloadTrust `json:"gcp,omitempty"`
+	Provider         CloudProvider     `json:"provider"`
+	ID               string            `json:"id"`
+	Name             string            `json:"name"`
+	AccountScope     string            `json:"account_scope,omitempty"`
+	Kind             string            `json:"kind,omitempty"`
+	Privilege        PrivilegeTier     `json:"privilege,omitempty"`
+	SourceLocation   string            `json:"source_location,omitempty"`
+	UnverifiedReason string            `json:"unverified_reason,omitempty"`
+	AWS              *AWSRoleTrust     `json:"aws,omitempty"`
+	Azure            *AzureTrustSpec   `json:"azure,omitempty"`
+	GCP              *GCPWorkloadTrust `json:"gcp,omitempty"`
 }
 
 // AWSRoleTrust holds the raw IAM AssumeRolePolicyDocument and OIDC provider context.

@@ -60,6 +60,9 @@ validate: check static-build cross-build tidy-check
 vuln:
 	"$(GO_BIN)" run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
 
+fuzz:
+	"$(GO_BIN)" test -fuzz=FuzzLoadCandidateAndDialects -fuzztime=10s ./internal/candidate
+
 release:
 	mkdir -p $(DIST)
 	@for t in $(RELEASE_TARGETS); do \
