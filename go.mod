@@ -1,6 +1,6 @@
 module github.com/alephnull-sh/paperlock
 
-go 1.24.3
+go 1.27.4
 
 require (
 	cel.dev/cel-go v0.33.4
