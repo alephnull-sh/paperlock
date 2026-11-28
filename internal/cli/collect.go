@@ -8,6 +8,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/alephnull-sh/paperlock/internal/candidate"
 	"github.com/alephnull-sh/paperlock/internal/domain"
 	githubprovider "github.com/alephnull-sh/paperlock/internal/providers/github"
 	"github.com/alephnull-sh/paperlock/internal/resolver"
@@ -68,6 +69,7 @@ type collectGitHubFlags struct {
 	orgs            []string
 	repos           []string
 	fromCloudBundle string
+	fromCandidates  []string
 	githubToken     string
 	githubAPIURL    string
 	out             string
@@ -79,7 +81,7 @@ func newCollectGitHubCmd(stdout, stderr io.Writer) *cobra.Command {
 		Use:   "github",
 		Short: "Export read-only GitHub OIDC, ruleset, custom property, and environment governance",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			plan := resolver.NewGitHubTargetPlan()
+			var seedIdentities []domain.CloudIdentity
 			enumerateOrgRepos := false
 
 			if f.fromCloudBundle != "" {
@@ -91,8 +93,17 @@ func newCollectGitHubCmd(stdout, stderr io.Writer) *cobra.Command {
 				if err := json.Unmarshal(raw, &cb); err != nil {
 					return fmt.Errorf("decode --from-cloud-bundle %s: %w", f.fromCloudBundle, err)
 				}
-				plan = resolver.ExtractTargetPlan(cb.Identities)
+				seedIdentities = append(seedIdentities, cb.Identities...)
 			}
+			if len(f.fromCandidates) > 0 {
+				candIDs, err := candidate.LoadPaths(f.fromCandidates)
+				if err != nil {
+					return err
+				}
+				seedIdentities = append(seedIdentities, candIDs...)
+			}
+
+			plan := resolver.ExtractTargetPlan(seedIdentities)
 
 			for _, org := range f.orgs {
 				plan.AddOrg(org)
@@ -103,7 +114,7 @@ func newCollectGitHubCmd(stdout, stderr io.Writer) *cobra.Command {
 			}
 
 			if len(plan.Orgs) == 0 && len(plan.Repos) == 0 {
-				return errors.New("specify --from-cloud-bundle, --org, or --repo to select GitHub targets")
+				return errors.New("specify --from-cloud-bundle, --from-candidate, --org, or --repo to select GitHub targets")
 			}
 
 			col := githubprovider.NewCollector(githubprovider.Config{
@@ -129,6 +140,7 @@ func newCollectGitHubCmd(stdout, stderr io.Writer) *cobra.Command {
 	cmd.Flags().StringSliceVar(&f.orgs, "org", nil, "GitHub organization/owner login(s) to enumerate and collect")
 	cmd.Flags().StringSliceVar(&f.repos, "repo", nil, "Explicit GitHub owner/repo target(s) to collect")
 	cmd.Flags().StringVar(&f.fromCloudBundle, "from-cloud-bundle", "", "Collect only the GitHub orgs/repos/environments referenced by a cloud bundle")
+	cmd.Flags().StringSliceVar(&f.fromCandidates, "from-candidate", nil, "Collect only the GitHub orgs/repos/environments referenced by a Terraform plan or policy JSON")
 	cmd.Flags().StringVar(&f.githubToken, "github-token", "", "GitHub token override (defaults to PAPERLOCK_GITHUB_TOKEN / GITHUB_TOKEN / GH_TOKEN)")
 	cmd.Flags().StringVar(&f.githubAPIURL, "github-api-url", "", "GitHub REST API base URL (defaults to https://api.github.com)")
 	cmd.Flags().StringVarP(&f.out, "out", "o", "", "Output file path (0600 permissions; '-' or empty writes to stdout)")

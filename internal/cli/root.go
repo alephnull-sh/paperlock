@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/alephnull-sh/paperlock/internal/candidate"
 	"github.com/alephnull-sh/paperlock/internal/domain"
 	"github.com/alephnull-sh/paperlock/internal/output"
 	githubprovider "github.com/alephnull-sh/paperlock/internal/providers/github"
@@ -61,6 +62,7 @@ func newVersionCmd(stdout io.Writer) *cobra.Command {
 type scanFlags struct {
 	cloud            cloudFlags
 	cloudBundle      string
+	candidates       []string
 	githubBundle     string
 	githubToken      string
 	githubAPIURL     string
@@ -74,7 +76,7 @@ func newScanCmd(stdout io.Writer) *cobra.Command {
 	var f scanFlags
 	cmd := &cobra.Command{
 		Use:   "scan",
-		Short: "Evaluate live or bundled cloud OIDC trust policies against live or bundled GitHub governance",
+		Short: "Evaluate live, bundled, or candidate (Terraform plan / JSON) OIDC trusts against GitHub governance",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runScan(cmd, stdout, f)
 		},
@@ -82,6 +84,7 @@ func newScanCmd(stdout io.Writer) *cobra.Command {
 
 	f.cloud.bind(cmd)
 	cmd.Flags().StringVar(&f.cloudBundle, "cloud-bundle", "", "Path to decoupled cloud trust bundle JSON (paperlock.cloud-bundle.v1)")
+	cmd.Flags().StringSliceVar(&f.candidates, "candidate", nil, "Candidate file or directory (terraform show -json plan or raw AWS/Azure/GCP policy JSON)")
 	cmd.Flags().StringVar(&f.githubBundle, "github-bundle", "", "Path to decoupled GitHub governance bundle JSON (paperlock.vcs-bundle.v1)")
 	cmd.Flags().StringVar(&f.githubToken, "github-token", "", "GitHub token override when querying live GitHub governance")
 	cmd.Flags().StringVar(&f.githubAPIURL, "github-api-url", "", "GitHub REST API base URL (defaults to https://api.github.com)")
@@ -96,17 +99,35 @@ func runScan(cmd *cobra.Command, stdout io.Writer, f scanFlags) error {
 	if f.format != "terminal" && f.format != "json" {
 		return fmt.Errorf("unsupported --format %q (expected terminal or json)", f.format)
 	}
-	if f.cloudBundle != "" && f.cloud.hasAny() {
-		return errors.New("cannot combine --cloud-bundle with live cloud flags (--aws, --azure, --gcp-project)")
+
+	sources := 0
+	if f.cloudBundle != "" {
+		sources++
 	}
-	if f.cloudBundle == "" && !f.cloud.hasAny() {
-		return errors.New("specify a cloud input: --cloud-bundle <file> or live flags (--aws, --azure, --azure-subscription, --gcp-project)")
+	if len(f.candidates) > 0 {
+		sources++
+	}
+	if f.cloud.hasAny() {
+		sources++
+	}
+	if sources == 0 {
+		return errors.New("specify a cloud input: --candidate <path>, --cloud-bundle <file>, or live flags (--aws, --azure, --azure-subscription, --gcp-project)")
+	}
+	if sources > 1 {
+		return errors.New("choose a single cloud input mode: --candidate, --cloud-bundle, or live cloud flags")
 	}
 
 	ctx := cmd.Context()
 	var identities []domain.CloudIdentity
 
-	if f.cloudBundle != "" {
+	switch {
+	case len(f.candidates) > 0:
+		var err error
+		identities, err = candidate.LoadPaths(f.candidates)
+		if err != nil {
+			return err
+		}
+	case f.cloudBundle != "":
 		rawCloud, err := os.ReadFile(f.cloudBundle)
 		if err != nil {
 			return fmt.Errorf("read cloud bundle: %w", err)
@@ -116,7 +137,7 @@ func runScan(cmd *cobra.Command, stdout io.Writer, f scanFlags) error {
 			return fmt.Errorf("decode cloud bundle %s: %w", f.cloudBundle, err)
 		}
 		identities = cb.Identities
-	} else {
+	default:
 		var err error
 		identities, err = f.cloud.collectAll(ctx)
 		if err != nil {

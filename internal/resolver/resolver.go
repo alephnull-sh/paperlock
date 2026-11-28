@@ -29,6 +29,32 @@ func Evaluate(identities []domain.CloudIdentity, snapshot domain.GitHubSnapshot,
 	hasUnverified := false
 
 	for _, id := range identities {
+		if strings.TrimSpace(id.UnverifiedReason) != "" {
+			hasUnverified = true
+			f := domain.Finding{
+				IdentityID:     id.ID,
+				IdentityName:   id.Name,
+				Provider:       id.Provider,
+				RuleID:         "candidate",
+				Class:          domain.ClassUnverified,
+				Tier:           domain.TierUnverified,
+				Severity:       domain.SeverityMedium,
+				Defect:         domain.DefectUncomputedCandidate,
+				Summary:        id.UnverifiedReason,
+				Remediation:    "Resolve dynamic/computed attributes before gating, or re-run paperlock against static policy inputs or post-apply live state.",
+				SourceLocation: id.SourceLocation,
+			}
+			report.Results = append(report.Results, domain.IdentityResult{
+				Identity:   id,
+				WorstClass: domain.ClassUnverified,
+				WorstTier:  domain.TierUnverified,
+				Findings:   []domain.Finding{f},
+			})
+			report.Summary.TotalIdentities++
+			report.Summary.UnverifiedCount++
+			continue
+		}
+
 		rules, err := CompileIdentity(id)
 		if err != nil {
 			return nil, err

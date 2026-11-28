@@ -28,7 +28,19 @@ export GITHUB_TOKEN="ghp_..."
 paperlock scan --aws --azure --gcp-project prod-42 --expected-org acme
 ```
 
-### 3. Decoupled Zero-Shared-Credential Scan (Separate Cloud & GitHub Teams)
+### 3. Pre-Apply Terraform Plan / Policy PR Gate (`--candidate`)
+
+Gate proposed IAM trust changes before `terraform apply` (supports `aws_iam_role`, `azuread_*`, `azurerm_*`, `azapi_resource` FFICs, and `google_iam_workload_identity_pool_provider` × IAM bindings, as well as raw policy JSON files or directories):
+
+```sh
+terraform plan -out=tfplan.binary
+terraform show -json tfplan.binary > tfplan.json
+
+# Gate against live GitHub governance (or --github-bundle):
+paperlock scan --candidate tfplan.json --expected-org acme
+```
+
+### 4. Decoupled Zero-Shared-Credential Scan (Separate Cloud & GitHub Teams)
 
 ```sh
 # Cloud IAM team exports OIDC trusts (0600 bundle):

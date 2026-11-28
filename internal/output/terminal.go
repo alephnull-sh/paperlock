@@ -51,6 +51,9 @@ func RenderTerminal(w io.Writer, rep *domain.Report) error {
 			}
 			_, _ = fmt.Fprintf(w, "    [%s] %s (%s)%s · %s\n",
 				f.Severity, f.Class, f.Tier, gateTag, scope)
+			if strings.TrimSpace(f.SourceLocation) != "" {
+				_, _ = fmt.Fprintf(w, "    Source: %s\n", f.SourceLocation)
+			}
 			_, _ = fmt.Fprintf(w, "    %s\n", f.Summary)
 			if f.Witness != nil && f.Witness.Subject != "" {
 				_, _ = fmt.Fprintf(w, "    Witness sub: %s\n", f.Witness.Subject)
