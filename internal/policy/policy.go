@@ -31,13 +31,16 @@ type CompiledRule interface {
 
 // ScopeHints summarizes the structural constraints and intended boundaries
 // extracted from a CompiledRule's AST so the cross-plane resolver knows which
-// GitHub entities to probe and what lock the author intended to enforce.
+// GitHub entities to probe and whether any opaque constraint could not be extracted.
 type ScopeHints struct {
-	Issuers              []string
-	Audiences            []string
-	MissingAudienceCheck bool
-	VacuousKeys          []string
-	Selectors            []TargetSelector
+	Issuers                []string
+	Audiences              []string
+	MissingAudienceCheck   bool
+	LooseAudiencePattern   string
+	AudienceMismatchReason string
+	VacuousKeys            []string
+	OpaqueConstraintReason string
+	Selectors              []TargetSelector
 }
 
 // TargetSelector describes one disjunctive branch of a cloud trust rule's
@@ -60,27 +63,30 @@ type TargetSelector struct {
 	IsOrgWildcard          bool
 	IsUnanchoredRepoPrefix bool
 	IsBranchWildcard       bool
+	IsEnvWildcard          bool
 }
 
 // HasSpecificGateIntent returns true when the cloud rule attempts to restrict
-// execution to a named environment, specific branch, tag ref, workflow ref, or
-// custom property (as opposed to an intentionally wide repo/branch/PR wildcard).
+// execution to a named or prefix-matched environment, specific branch, tag ref,
+// reusable workflow ref, or custom property (as opposed to an intentionally
+// wide repo/branch/PR wildcard).
 func (s TargetSelector) HasSpecificGateIntent() bool {
+	if s.IsEnvWildcard {
+		return true
+	}
+	if s.WorkflowRef != "" {
+		return true
+	}
 	if s.IsOpenSubject || s.IsOrgWildcard || s.IsUnanchoredOrgPrefix || s.IsUnanchoredRepoPrefix || s.IsBranchWildcard || s.AllowsPullRequest {
-		// Wait: if someone writes `repo:acme/*` PLUS `custom_property:tier == prod`,
-		// the custom property IS a specific gate intent!
 		if len(s.CustomProperties) > 0 && !s.IsBranchWildcard && !s.AllowsPullRequest {
 			return true
 		}
-		if s.Environment != "" && !ContainsWildcard(s.Environment) {
+		if s.Environment != "" {
 			return true
 		}
 		return false
 	}
 	if s.Environment != "" {
-		return true
-	}
-	if s.WorkflowRef != "" {
 		return true
 	}
 	if len(s.CustomProperties) > 0 {

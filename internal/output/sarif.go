@@ -1,6 +1,8 @@
 package output
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -49,11 +51,12 @@ type sarifText struct {
 }
 
 type sarifResult struct {
-	RuleID     string          `json:"ruleId"`
-	Level      string          `json:"level"`
-	Message    sarifText       `json:"message"`
-	Locations  []sarifLocation `json:"locations,omitempty"`
-	Properties map[string]any  `json:"properties,omitempty"`
+	RuleID              string            `json:"ruleId"`
+	Level               string            `json:"level"`
+	Message             sarifText         `json:"message"`
+	Locations           []sarifLocation   `json:"locations,omitempty"`
+	PartialFingerprints map[string]string `json:"partialFingerprints,omitempty"`
+	Properties          map[string]any    `json:"properties,omitempty"`
 }
 
 type sarifLocation struct {
@@ -122,8 +125,8 @@ func MarshalSARIF(rep *domain.Report, toolVersion string) ([]byte, error) {
 				r := sarifRule{
 					ID:               ruleID,
 					Name:             string(f.Defect),
-					ShortDescription: sarifText{Text: fmt.Sprintf("OIDC cross-plane finding: %s (%s)", f.Defect, f.Class)},
-					DefaultConfig:    sarifRuleConfig{Level: level},
+					ShortDescription: sarifText{Text: fmt.Sprintf("OIDC cross-plane finding: %s", f.Defect)},
+					DefaultConfig:    sarifRuleConfig{Level: canonicalRuleLevel(f.Defect)},
 				}
 				if f.Remediation != "" {
 					r.Help = &sarifText{Text: f.Remediation}
@@ -141,6 +144,9 @@ func MarshalSARIF(rep *domain.Report, toolVersion string) ([]byte, error) {
 				Level:     level,
 				Message:   sarifText{Text: msg},
 				Locations: []sarifLocation{buildSARIFLocation(f)},
+				PartialFingerprints: map[string]string{
+					"paperlockFindingHash/v1": findingFingerprint(f),
+				},
 				Properties: map[string]any{
 					"provider":      f.Provider,
 					"finding_class": f.Class,
@@ -159,6 +165,28 @@ func MarshalSARIF(rep *domain.Report, toolVersion string) ([]byte, error) {
 		return nil, fmt.Errorf("encode sarif 2.1.0: %w", err)
 	}
 	return append(encoded, '\n'), nil
+}
+
+func findingFingerprint(f domain.Finding) string {
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "%s|%s|%s|%s|%s|%s",
+		f.Provider, f.IdentityID, f.RuleID, f.Defect, f.TargetRepo, f.TargetScope)
+	return hex.EncodeToString(h.Sum(nil))[:32]
+}
+
+func canonicalRuleLevel(d domain.DefectCode) string {
+	switch d {
+	case domain.DefectRepoBranchWildcard, domain.DefectPullRequestTrust,
+		domain.DefectStaleReviewRetention, domain.DefectUnrestrictedEnvBranches,
+		domain.DefectOrphanedArchivedRepo:
+		return "note"
+	case domain.DefectInsufficientGitHubPerms, domain.DefectUnsupportedExpression,
+		domain.DefectUncomputedCandidate, domain.DefectOrphanedDeletedTarget,
+		domain.DefectOrgWildcard:
+		return "warning"
+	default:
+		return "error"
+	}
 }
 
 func sarifLevelForFinding(f domain.Finding) string {

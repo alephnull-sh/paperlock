@@ -6,8 +6,8 @@ import (
 )
 
 // ParseGitHubSubjectPattern extracts a structured TargetSelector from a GitHub
-// OIDC `sub` value or glob pattern (legacy `repo:owner/name:...`, July 2026
-// immutable `repo:owner@oid/name@rid:...`, or custom `key:value:...` subjects).
+// OIDC `sub` value or glob pattern (`repo:owner/name:...`, immutable
+// `repo:owner@oid/name@rid:...`, or custom `key:value:...` subjects).
 func ParseGitHubSubjectPattern(pattern string, wildcardOperator bool) TargetSelector {
 	var sel TargetSelector
 	trimmed := strings.TrimSpace(pattern)
@@ -46,7 +46,6 @@ func ParseGitHubSubjectPattern(pattern string, wildcardOperator bool) TargetSele
 func parseRepoSegment(repoExpr string, hasTrailingColon bool, wildcardOperator bool, sel *TargetSelector) {
 	slashIdx := strings.IndexByte(repoExpr, '/')
 	if slashIdx == -1 {
-		// No `/` after `repo:`, e.g. `repo:*` or `repo:acme*`.
 		if wildcardOperator && repoExpr == "*" {
 			sel.IsOpenSubject = true
 			return
@@ -98,11 +97,8 @@ func parseRepoSegment(repoExpr string, hasTrailingColon bool, wildcardOperator b
 		if name == "*" {
 			sel.IsOrgWildcard = true
 		} else if !hasTrailingColon && strings.HasSuffix(name, "*") {
-			// Classic StringLike bug: `repo:acme/app*` (without trailing `:`)
-			// matches sibling repositories such as `acme/app-sandbox`!
 			sel.IsUnanchoredRepoPrefix = true
 		} else {
-			// `repo:acme/app*:` with trailing colon still matches sibling repos `acme/app-2`!
 			sel.IsUnanchoredRepoPrefix = true
 		}
 		return
@@ -136,19 +132,17 @@ func parseContextSegment(ctx string, wildcardOperator bool, sel *TargetSelector)
 	switch {
 	case strings.HasPrefix(ctx, "environment:"):
 		env := strings.TrimPrefix(ctx, "environment:")
-		// Strip trailing `:...` if custom claim keys follow environment
 		if idx := strings.IndexByte(env, ':'); idx != -1 {
 			env = env[:idx]
 		}
 		sel.Environment = env
 		if wildcardOperator && ContainsWildcard(env) {
-			sel.IsBranchWildcard = true
+			sel.IsEnvWildcard = true
 		}
 	case ctx == "pull_request" || strings.HasPrefix(ctx, "pull_request:"):
 		sel.AllowsPullRequest = true
 	case strings.HasPrefix(ctx, "ref:"):
 		ref := strings.TrimPrefix(ctx, "ref:")
-		// Strip trailing custom segments after ref if any (note refs don't contain `:`)
 		if idx := strings.IndexByte(ref, ':'); idx != -1 {
 			ref = ref[:idx]
 		}
@@ -179,7 +173,16 @@ func parseCustomKeyValueSubject(subj string, wildcardOperator bool, sel *TargetS
 		k, v := parts[i], parts[i+1]
 		switch k {
 		case "repository_owner":
-			sel.Org = v
+			if wildcardOperator && ContainsWildcard(v) {
+				if v == "*" {
+					sel.IsOpenSubject = true
+				} else {
+					sel.Org = strings.TrimRight(v, "*?")
+					sel.IsUnanchoredOrgPrefix = true
+				}
+			} else {
+				sel.Org = v
+			}
 		case "repository_owner_id":
 			if id, err := strconv.ParseInt(v, 10, 64); err == nil {
 				sel.OwnerID = id
@@ -187,7 +190,13 @@ func parseCustomKeyValueSubject(subj string, wildcardOperator bool, sel *TargetS
 		case "repository":
 			if strings.Contains(v, "/") {
 				if wildcardOperator && ContainsWildcard(v) {
-					sel.RepoPattern = v
+					sub := ParseGitHubSubjectPattern("repo:"+v+":*", true)
+					sel.Org = sub.Org
+					sel.RepoPattern = sub.RepoPattern
+					sel.IsOpenSubject = sel.IsOpenSubject || sub.IsOpenSubject
+					sel.IsOrgWildcard = sel.IsOrgWildcard || sub.IsOrgWildcard
+					sel.IsUnanchoredOrgPrefix = sel.IsUnanchoredOrgPrefix || sub.IsUnanchoredOrgPrefix
+					sel.IsUnanchoredRepoPrefix = sel.IsUnanchoredRepoPrefix || sub.IsUnanchoredRepoPrefix
 				} else {
 					sel.Repo = v
 					sel.Org = strings.SplitN(v, "/", 2)[0]
@@ -200,6 +209,9 @@ func parseCustomKeyValueSubject(subj string, wildcardOperator bool, sel *TargetS
 			}
 		case "environment":
 			sel.Environment = v
+			if wildcardOperator && ContainsWildcard(v) {
+				sel.IsEnvWildcard = true
+			}
 		case "ref":
 			sel.Ref = v
 			if wildcardOperator && isBroadBranchGlob(v) {
@@ -208,13 +220,16 @@ func parseCustomKeyValueSubject(subj string, wildcardOperator bool, sel *TargetS
 		case "job_workflow_ref":
 			sel.WorkflowRef = v
 		default:
+			if k == "*" || (wildcardOperator && ContainsWildcard(k)) {
+				continue
+			}
 			if sel.CustomProperties == nil {
 				sel.CustomProperties = make(map[string]string)
 			}
 			sel.CustomProperties[k] = v
 		}
 	}
-	if sel.Org == "" && sel.OwnerID == 0 && sel.Repo == "" && sel.RepoID == 0 && sel.RepoPattern == "" {
+	if sel.Org == "" && sel.OwnerID == 0 && sel.Repo == "" && sel.RepoID == 0 && sel.RepoPattern == "" && sel.WorkflowRef == "" {
 		sel.IsOpenSubject = true
 	}
 }

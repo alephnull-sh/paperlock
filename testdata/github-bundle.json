@@ -67,11 +67,12 @@
         "owner_id": 98123,
         "private": true,
         "default_branch": "main",
-        "created_at": "2026-09-01T00:00:00Z",
+        "created_at": "2025-09-01T00:00:00Z",
         "oidc_subject_template": {
           "state": "verified",
           "value": {
-            "use_default": true
+            "use_default": false,
+            "include_claim_keys": ["repo", "context", "repository_owner_id"]
           }
         },
         "branches": {

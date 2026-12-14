@@ -2,9 +2,11 @@ package azureprovider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 
@@ -29,6 +31,7 @@ const (
 // ARM (User-Assigned Managed Identity 2025-01-31-preview) collector.
 type Config struct {
 	IncludeEntraApps bool
+	AppIDs           []string
 	Subscriptions    []string
 	Credential       azcore.TokenCredential
 	GraphBaseURL     string
@@ -40,6 +43,7 @@ type Config struct {
 
 type Collector struct {
 	includeEntra  bool
+	appIDs        []string
 	subscriptions []string
 	cred          azcore.TokenCredential
 	graphBase     string
@@ -74,7 +78,8 @@ func NewCollector(cfg Config) (*Collector, error) {
 		conc = defaultConcurrency
 	}
 	return &Collector{
-		includeEntra:  cfg.IncludeEntraApps,
+		includeEntra:  cfg.IncludeEntraApps || len(cfg.AppIDs) > 0,
+		appIDs:        slices.Clone(cfg.AppIDs),
 		subscriptions: cfg.Subscriptions,
 		cred:          cred,
 		graphBase:     graphBase,
@@ -221,17 +226,37 @@ func (c *Collector) collectEntraApps(ctx context.Context) ([]domain.CloudIdentit
 	}
 
 	var apps []graphApp
-	nextURL := c.graphBase + "/beta/applications?$select=id,appId,displayName&$top=100"
-	for nextURL != "" {
-		var page struct {
-			Value    []graphApp `json:"value"`
-			NextLink string     `json:"@odata.nextLink"`
+	if len(c.appIDs) > 0 {
+		for _, targetID := range c.appIDs {
+			targetID = strings.TrimSpace(targetID)
+			if targetID == "" {
+				continue
+			}
+			// Try filter by appId (client ID) or id (object ID).
+			escaped := strings.ReplaceAll(targetID, "'", "''")
+			filterQuery := url.QueryEscape(fmt.Sprintf("appId eq '%s' or id eq '%s'", escaped, escaped))
+			u := fmt.Sprintf("%s/beta/applications?$select=id,appId,displayName&$filter=%s", c.graphBase, filterQuery)
+			var page struct {
+				Value []graphApp `json:"value"`
+			}
+			if _, err := httpx.DoJSON(ctx, c.client, http.MethodGet, u, hdrs, nil, &page); err != nil {
+				return nil, fmt.Errorf("lookup entra application %s: %w", targetID, err)
+			}
+			apps = append(apps, page.Value...)
 		}
-		if _, err := httpx.DoJSON(ctx, c.client, http.MethodGet, nextURL, hdrs, nil, &page); err != nil {
-			return nil, fmt.Errorf("list entra applications (/beta): %w", err)
+	} else {
+		nextURL := c.graphBase + "/beta/applications?$select=id,appId,displayName&$top=100"
+		for nextURL != "" {
+			var page struct {
+				Value    []graphApp `json:"value"`
+				NextLink string     `json:"@odata.nextLink"`
+			}
+			if _, err := httpx.DoJSON(ctx, c.client, http.MethodGet, nextURL, hdrs, nil, &page); err != nil {
+				return nil, fmt.Errorf("list entra applications (/beta): %w", err)
+			}
+			apps = append(apps, page.Value...)
+			nextURL = page.NextLink
 		}
-		apps = append(apps, page.Value...)
-		nextURL = page.NextLink
 	}
 
 	if len(apps) == 0 {
@@ -247,7 +272,7 @@ func (c *Collector) collectEntraApps(ctx context.Context) ([]domain.CloudIdentit
 	var (
 		mu       sync.Mutex
 		wg       sync.WaitGroup
-		firstErr error
+		fatalErr error
 		out      []domain.CloudIdentity
 	)
 	workers := min(c.concurrency, len(apps))
@@ -259,14 +284,37 @@ func (c *Collector) collectEntraApps(ctx context.Context) ([]domain.CloudIdentit
 				if ctx.Err() != nil {
 					return
 				}
+				name := app.DisplayName
+				if name == "" {
+					name = app.AppID
+				}
 				ficURL := fmt.Sprintf("%s/beta/applications/%s/federatedIdentityCredentials", c.graphBase, url.PathEscape(app.ID))
 				var ficResp struct {
 					Value []graphFIC `json:"value"`
 				}
 				if _, fErr := httpx.DoJSON(ctx, c.client, http.MethodGet, ficURL, hdrs, nil, &ficResp); fErr != nil {
+					var apiErr *httpx.APIError
+					if errors.As(fErr, &apiErr) {
+						if apiErr.IsNotFound() {
+							// Application deleted concurrently during tenant enumeration.
+							continue
+						}
+						if apiErr.IsPermissionDenied() {
+							mu.Lock()
+							out = append(out, domain.CloudIdentity{
+								Provider:         domain.ProviderAzure,
+								ID:               fmt.Sprintf("azure:app/%s (%s)", name, app.AppID),
+								Name:             name,
+								Kind:             "entra-application",
+								UnverifiedReason: fmt.Sprintf("unable to read federatedIdentityCredentials on Entra application %s (%s): %v", name, app.AppID, apiErr),
+							})
+							mu.Unlock()
+							continue
+						}
+					}
 					mu.Lock()
-					if firstErr == nil {
-						firstErr = fmt.Errorf("get federatedIdentityCredentials for app %s: %w", app.ID, fErr)
+					if fatalErr == nil {
+						fatalErr = fmt.Errorf("get federatedIdentityCredentials for app %s: %w", app.ID, fErr)
 					}
 					mu.Unlock()
 					return
@@ -283,10 +331,6 @@ func (c *Collector) collectEntraApps(ctx context.Context) ([]domain.CloudIdentit
 				if cErr != nil || len(rules) == 0 {
 					continue
 				}
-				name := app.DisplayName
-				if name == "" {
-					name = app.AppID
-				}
 				mu.Lock()
 				out = append(out, domain.CloudIdentity{
 					Provider: domain.ProviderAzure,
@@ -300,9 +344,12 @@ func (c *Collector) collectEntraApps(ctx context.Context) ([]domain.CloudIdentit
 		}()
 	}
 	wg.Wait()
-	if firstErr != nil {
-		return nil, firstErr
+	if fatalErr != nil {
+		return nil, fatalErr
 	}
+	slices.SortFunc(out, func(a, b domain.CloudIdentity) int {
+		return strings.Compare(a.ID, b.ID)
+	})
 	return out, nil
 }
 
@@ -382,6 +429,18 @@ func (c *Collector) collectSubscriptionUAMIs(ctx context.Context, subID string) 
 			Value []armFIC `json:"value"`
 		}
 		if _, err := httpx.DoJSON(ctx, c.client, http.MethodGet, ficURL, hdrs, nil, &ficResp); err != nil {
+			var apiErr *httpx.APIError
+			if errors.As(err, &apiErr) && apiErr.IsPermissionDenied() {
+				out = append(out, domain.CloudIdentity{
+					Provider:         domain.ProviderAzure,
+					ID:               uami.ID,
+					Name:             uami.Name,
+					AccountScope:     subID,
+					Kind:             "user-assigned-managed-identity",
+					UnverifiedReason: fmt.Sprintf("unable to read federatedIdentityCredentials on UAMI %s: %v", uami.ID, apiErr),
+				})
+				continue
+			}
 			return nil, fmt.Errorf("list federatedIdentityCredentials on UAMI %s: %w", uami.ID, err)
 		}
 		if len(ficResp.Value) == 0 {

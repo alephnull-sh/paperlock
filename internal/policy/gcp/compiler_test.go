@@ -18,8 +18,6 @@ func TestCompile_SplitBrainProviderAndBindingIntersection(t *testing.T) {
 			"attribute.repository": "assertion.repository",
 			"attribute.owner":      "assertion.repository_owner",
 		},
-		// Classic GCP trap: condition checks only repository_owner, while binding
-		// checks only attribute.repository — leaving ALL branches & PRs open!
 		Condition: "assertion.repository_owner == 'acme'",
 		Bindings: []domain.GCPIAMBinding{
 			{
@@ -49,7 +47,6 @@ func TestCompile_SplitBrainProviderAndBindingIntersection(t *testing.T) {
 
 	defaultAud := hints.Audiences[0]
 
-	// Unreviewed PR token on acme/public-sdk is ACCEPTED by GCP WIF!
 	prBag := domain.NewClaimBag(
 		domain.GitHubActionsIssuer,
 		"repo:acme/public-sdk:pull_request",
@@ -64,7 +61,6 @@ func TestCompile_SplitBrainProviderAndBindingIntersection(t *testing.T) {
 		t.Fatalf("expected split-brain GCP WIF binding to accept PR token: ok=%v err=%v", ok, err)
 	}
 
-	// Sibling repo acme/other is REJECTED by the principalSet binding!
 	otherRepoBag := domain.NewClaimBag(
 		domain.GitHubActionsIssuer,
 		"repo:acme/other:ref:refs/heads/main",
@@ -76,6 +72,108 @@ func TestCompile_SplitBrainProviderAndBindingIntersection(t *testing.T) {
 	)
 	if ok, _ := rule.Evaluate(otherRepoBag); ok {
 		t.Fatalf("expected principalSet binding to reject acme/other")
+	}
+}
+
+func TestCompile_LogicalOrAndInListExpandMultipleDNFSelectors(t *testing.T) {
+	spec := &domain.GCPWorkloadTrust{
+		ProjectNumber: "12345",
+		PoolID:        "pool",
+		ProviderID:    "prov",
+		IssuerURI:     domain.GitHubActionsIssuer,
+		AttributeMap: map[string]string{
+			"google.subject": "assertion.sub",
+		},
+		Condition: "(assertion.repository == 'rogue-org/backdoor' || assertion.repository == 'acme/locked') && assertion.environment in ['dev-open', 'prod-locked']",
+		Bindings: []domain.GCPIAMBinding{
+			{
+				Role:   "roles/iam.workloadIdentityUser",
+				Member: "principalSet://iam.googleapis.com/projects/12345/locations/global/workloadIdentityPools/pool/*",
+			},
+		},
+	}
+
+	rules, err := Compile(spec)
+	if err != nil || len(rules) != 1 {
+		t.Fatalf("Compile failed: err=%v len=%d", err, len(rules))
+	}
+	hints := rules[0].Hints()
+	if hints.OpaqueConstraintReason != "" {
+		t.Fatalf("expected clean DNF extraction with empty OpaqueConstraintReason, got %q", hints.OpaqueConstraintReason)
+	}
+	if len(hints.Selectors) != 4 {
+		t.Fatalf("expected 4 DNF selectors (2 repos x 2 envs), got %d: %+v", len(hints.Selectors), hints.Selectors)
+	}
+
+	foundRogue := false
+	foundDev := false
+	for _, s := range hints.Selectors {
+		if s.Repo == "rogue-org/backdoor" && s.Org == "rogue-org" {
+			foundRogue = true
+		}
+		if s.Repo == "acme/locked" && s.Environment == "dev-open" {
+			foundDev = true
+		}
+	}
+	if !foundRogue || !foundDev {
+		t.Fatalf("expected both rogue-org/backdoor and dev-open branches preserved, got %+v", hints.Selectors)
+	}
+}
+
+func TestCompile_CompositeAttributeMappingTemplateAndOpaqueCEL(t *testing.T) {
+	// Exact composite pattern used in integration/live-lab/gcp/main.tf:
+	// attribute.repo_env = assertion.repository_id + ':' + assertion.environment
+	spec := &domain.GCPWorkloadTrust{
+		ProjectNumber: "123456789012",
+		PoolID:        "paperlock-lab-pool",
+		ProviderID:    "github-oidc",
+		IssuerURI:     domain.GitHubActionsIssuer,
+		AttributeMap: map[string]string{
+			"google.subject":     "assertion.sub",
+			"attribute.repo_env": "assertion.repository_id + ':' + assertion.environment",
+		},
+		Condition: "assertion.repository_owner == 'alephnull-sh'",
+		Bindings: []domain.GCPIAMBinding{
+			{
+				Role:   "roles/iam.workloadIdentityUser",
+				Member: "principalSet://iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/paperlock-lab-pool/attribute.repo_env/1475197463:live-lab",
+			},
+		},
+	}
+
+	rules, err := Compile(spec)
+	if err != nil || len(rules) != 1 {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	hints := rules[0].Hints()
+	if hints.OpaqueConstraintReason != "" {
+		t.Fatalf("expected composite attribute.repo_env to decompose cleanly, got opaque=%q", hints.OpaqueConstraintReason)
+	}
+	if len(hints.Selectors) != 1 || hints.Selectors[0].RepoID != 1475197463 || hints.Selectors[0].Environment != "live-lab" {
+		t.Fatalf("unexpected decomposed selector: %+v", hints.Selectors)
+	}
+
+	// Opaque CEL (`endsWith` / regex alternation) MUST populate OpaqueConstraintReason!
+	opaqueSpec := &domain.GCPWorkloadTrust{
+		ProjectNumber: "12345",
+		PoolID:        "pool",
+		ProviderID:    "prov",
+		IssuerURI:     domain.GitHubActionsIssuer,
+		AttributeMap:  map[string]string{"google.subject": "assertion.sub"},
+		Condition:     "assertion.repository == 'acme/infra' && assertion.sub.endsWith(':environment:prod')",
+		Bindings: []domain.GCPIAMBinding{
+			{
+				Role:   "roles/iam.workloadIdentityUser",
+				Member: "principalSet://iam.googleapis.com/projects/12345/locations/global/workloadIdentityPools/pool/*",
+			},
+		},
+	}
+	oRules, err := Compile(opaqueSpec)
+	if err != nil || len(oRules) != 1 {
+		t.Fatalf("Compile opaqueSpec failed: %v", err)
+	}
+	if oRules[0].Hints().OpaqueConstraintReason == "" {
+		t.Fatalf("expected OpaqueConstraintReason to be populated for CEL endsWith()")
 	}
 }
 
@@ -103,7 +201,6 @@ func TestCompile_MissingOptionalClaimEvaluatesFalseNotError(t *testing.T) {
 	}
 	aud := rules[0].Hints().Audiences[0]
 
-	// Token without `environment` claim should cleanly return false (not error!)
 	noEnv := domain.NewClaimBag(
 		domain.GitHubActionsIssuer,
 		"repo:acme/infra:ref:refs/heads/main",

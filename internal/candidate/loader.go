@@ -16,12 +16,8 @@ import (
 const MaxCandidateFileBytes = 32 * 1024 * 1024
 
 // LoadPaths loads candidate CloudIdentities from one or more files or directories.
-// Supported JSON shapes:
-//  1. Terraform / OpenTofu plan JSON (`terraform show -json tfplan`)
-//  2. `paperlock.cloud-bundle.v1` JSON
-//  3. Raw AWS IAM AssumeRolePolicyDocument JSON
-//  4. Raw Azure Entra / ARM Federated Identity Credential JSON (classic or FFIC)
-//  5. Raw GCP Workload Identity Pool Provider (+ optional bindings) JSON
+// Raw HCL (.tf / .tfvars) inputs are rejected loudly with instructions to export
+// a rendered Terraform plan JSON (`terraform show -json`).
 func LoadPaths(paths []string) ([]domain.CloudIdentity, error) {
 	var files []string
 	for _, p := range paths {
@@ -34,10 +30,14 @@ func LoadPaths(paths []string) ([]domain.CloudIdentity, error) {
 			return nil, fmt.Errorf("stat candidate path %s: %w", p, err)
 		}
 		if !info.IsDir() {
+			if isHCLFileName(p) {
+				return nil, fmt.Errorf("candidate file %s is raw HCL; run 'terraform plan -out=tfplan && terraform show -json tfplan > tfplan.json' and pass tfplan.json to --candidate", p)
+			}
 			files = append(files, p)
 			continue
 		}
 		var dirFiles []string
+		sawHCL := false
 		walkErr := filepath.WalkDir(p, func(cur string, d fs.DirEntry, wErr error) error {
 			if wErr != nil {
 				return wErr
@@ -45,7 +45,12 @@ func LoadPaths(paths []string) ([]domain.CloudIdentity, error) {
 			if d.IsDir() {
 				return nil
 			}
-			if strings.HasSuffix(strings.ToLower(d.Name()), ".json") {
+			name := strings.ToLower(d.Name())
+			if isHCLFileName(name) {
+				sawHCL = true
+				return nil
+			}
+			if strings.HasSuffix(name, ".json") {
 				dirFiles = append(dirFiles, cur)
 			}
 			return nil
@@ -53,8 +58,18 @@ func LoadPaths(paths []string) ([]domain.CloudIdentity, error) {
 		if walkErr != nil {
 			return nil, fmt.Errorf("walk candidate directory %s: %w", p, walkErr)
 		}
+		if len(dirFiles) == 0 {
+			if sawHCL {
+				return nil, fmt.Errorf("candidate directory %s contains .tf HCL files and no rendered plan JSON; run 'terraform plan -out=tfplan && terraform show -json tfplan > tfplan.json' and pass tfplan.json to --candidate", p)
+			}
+			return nil, fmt.Errorf("candidate directory %s contains no JSON files", p)
+		}
 		slices.Sort(dirFiles)
 		files = append(files, dirFiles...)
+	}
+
+	if len(files) == 0 {
+		return nil, fmt.Errorf("no candidate JSON files provided")
 	}
 
 	var out []domain.CloudIdentity
@@ -77,6 +92,11 @@ func LoadPaths(paths []string) ([]domain.CloudIdentity, error) {
 		out = append(out, ids...)
 	}
 	return out, nil
+}
+
+func isHCLFileName(name string) bool {
+	lower := strings.ToLower(name)
+	return strings.HasSuffix(lower, ".tf") || strings.HasSuffix(lower, ".tfvars") || strings.HasSuffix(lower, ".hcl")
 }
 
 // LoadBytes parses a single candidate JSON payload into CloudIdentities.

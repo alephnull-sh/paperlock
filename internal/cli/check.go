@@ -75,9 +75,10 @@ func runCheck(cmd *cobra.Command, stdout io.Writer, f checkFlags) error {
 		}
 	}
 
-	if f.cloud.azureEntra || len(f.cloud.azureSubs) > 0 {
+	if f.cloud.azureEntra || len(f.cloud.azureAppIDs) > 0 || len(f.cloud.azureSubs) > 0 {
 		col, err := azureprovider.NewCollector(azureprovider.Config{
 			IncludeEntraApps: f.cloud.azureEntra,
+			AppIDs:           f.cloud.azureAppIDs,
 			Subscriptions:    f.cloud.azureSubs,
 			GraphBaseURL:     f.cloud.azureGraphBaseURL,
 			ARMBaseURL:       f.cloud.azureARMBaseURL,

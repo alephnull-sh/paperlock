@@ -10,8 +10,8 @@ import (
 )
 
 // ParseWorkflowYAML inspects a GitHub Actions workflow file strictly for
-// OIDC-relevant signals (`id-token: write`, external PR triggers, environments,
-// and reusable workflow calls) without attempting full static dataflow analysis.
+// OIDC-relevant signals (`id-token: write`, external PR triggers, and per-job
+// environment gating) without attempting full static dataflow analysis.
 func ParseWorkflowYAML(path string, raw []byte) (domain.WorkflowSignal, error) {
 	sig := domain.WorkflowSignal{Path: path}
 	var doc yaml.Node
@@ -41,8 +41,8 @@ func ParseWorkflowYAML(path string, raw []byte) (domain.WorkflowSignal, error) {
 		}
 	}
 
-	jobGrantsIDToken := false
-	hasJobWithoutPermOverride := false
+	anyJobIDToken := false
+	hasJobNodes := false
 
 	if jobsNode != nil && jobsNode.Kind == yaml.MappingNode {
 		for i := 0; i+1 < len(jobsNode.Content); i += 2 {
@@ -50,7 +50,12 @@ func ParseWorkflowYAML(path string, raw []byte) (domain.WorkflowSignal, error) {
 			if jobBody.Kind != yaml.MappingNode {
 				continue
 			}
+			hasJobNodes = true
 			jobHasPermissions := false
+			jobPermIDToken := false
+			jobEnvName := ""
+			jobHasDynamicEnv := false
+
 			for j := 0; j+1 < len(jobBody.Content); j += 2 {
 				jk := jobBody.Content[j].Value
 				jv := jobBody.Content[j+1]
@@ -58,28 +63,38 @@ func ParseWorkflowYAML(path string, raw []byte) (domain.WorkflowSignal, error) {
 				case "permissions":
 					jobHasPermissions = true
 					if grantsIDTokenWrite(jv) {
-						jobGrantsIDToken = true
+						jobPermIDToken = true
 					}
 				case "environment":
-					if envName := extractEnvironmentName(jv); envName != "" && !slices.Contains(sig.ReferencedEnvironments, envName) {
-						sig.ReferencedEnvironments = append(sig.ReferencedEnvironments, envName)
-					}
-				case "uses":
-					if jv.Kind == yaml.ScalarNode && strings.TrimSpace(jv.Value) != "" {
-						u := strings.TrimSpace(jv.Value)
-						if !slices.Contains(sig.ReusableWorkflowTargets, u) {
-							sig.ReusableWorkflowTargets = append(sig.ReusableWorkflowTargets, u)
+					envName, isDynamic := extractEnvironmentName(jv)
+					if isDynamic {
+						jobHasDynamicEnv = true
+					} else if envName != "" {
+						jobEnvName = envName
+						if !slices.Contains(sig.ReferencedEnvironments, envName) {
+							sig.ReferencedEnvironments = append(sig.ReferencedEnvironments, envName)
 						}
 					}
 				}
 			}
-			if !jobHasPermissions {
-				hasJobWithoutPermOverride = true
+
+			effectiveIDToken := jobPermIDToken || (!jobHasPermissions && topIDTokenWrite)
+			if effectiveIDToken {
+				anyJobIDToken = true
+				if jobEnvName == "" || jobHasDynamicEnv {
+					sig.HasUngatedIDToken = true
+				} else if !slices.Contains(sig.IDTokenEnvironments, jobEnvName) {
+					sig.IDTokenEnvironments = append(sig.IDTokenEnvironments, jobEnvName)
+				}
 			}
 		}
 	}
 
-	sig.GrantsIDTokenWrite = jobGrantsIDToken || (topIDTokenWrite && (jobsNode == nil || hasJobWithoutPermOverride))
+	if !hasJobNodes && topIDTokenWrite {
+		anyJobIDToken = true
+		sig.HasUngatedIDToken = true
+	}
+	sig.GrantsIDTokenWrite = anyJobIDToken
 	return sig, nil
 }
 
@@ -132,26 +147,27 @@ func grantsIDTokenWrite(node *yaml.Node) bool {
 	return false
 }
 
-func extractEnvironmentName(node *yaml.Node) string {
+func extractEnvironmentName(node *yaml.Node) (name string, isDynamic bool) {
 	if node == nil {
-		return ""
+		return "", false
 	}
 	if node.Kind == yaml.ScalarNode {
 		val := strings.TrimSpace(node.Value)
 		if strings.Contains(val, "${{") {
-			return ""
+			return "", true
 		}
-		return val
+		return val, false
 	}
 	if node.Kind == yaml.MappingNode {
 		for i := 0; i+1 < len(node.Content); i += 2 {
 			if node.Content[i].Value == "name" && node.Content[i+1].Kind == yaml.ScalarNode {
 				val := strings.TrimSpace(node.Content[i+1].Value)
-				if !strings.Contains(val, "${{") {
-					return val
+				if strings.Contains(val, "${{") {
+					return "", true
 				}
+				return val, false
 			}
 		}
 	}
-	return ""
+	return "", false
 }

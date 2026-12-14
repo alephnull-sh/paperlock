@@ -16,6 +16,6 @@ func main() {
 			os.Exit(exitErr.Code)
 		}
 		_, _ = fmt.Fprintf(os.Stderr, "paperlock: error: %v\n", err)
-		os.Exit(2)
+		os.Exit(3)
 	}
 }

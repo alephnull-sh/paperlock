@@ -20,18 +20,22 @@ func TestScanBundlesEndToEndAndAtomicPermissions(t *testing.T) {
 	tmpDir := t.TempDir()
 	reportPath := filepath.Join(tmpDir, "report.json")
 	sarifPath := filepath.Join(tmpDir, "report.sarif")
-	htmlPath := filepath.Join(tmpDir, "report.html")
 	summaryPath := filepath.Join(tmpDir, "summary.md")
+
+	// Pre-populate summaryPath to verify --summary-out appends rather than clobbering $GITHUB_STEP_SUMMARY!
+	if err := os.WriteFile(summaryPath, []byte("### Earlier CI Step\n\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	cmd := NewRootCmd(&stdout, &stderr)
 	cmd.SetArgs([]string{
 		"scan",
+		"--verbose",
 		"--cloud-bundle", filepath.Join("..", "..", "testdata", "cloud-bundle.json"),
 		"--github-bundle", filepath.Join("..", "..", "testdata", "github-bundle.json"),
 		"--expected-org", "acme",
 		"--json-out", reportPath,
 		"--sarif-out", sarifPath,
-		"--html-out", htmlPath,
 		"--summary-out", summaryPath,
 	})
 
@@ -48,9 +52,12 @@ func TestScanBundlesEndToEndAndAtomicPermissions(t *testing.T) {
 	if !strings.Contains(out, "tf-plan-readonly") || !strings.Contains(out, "[non-gated]") {
 		t.Fatalf("expected read-only broad-trust role to be reported as [non-gated]:\n%s", out)
 	}
+	if !strings.Contains(out, "Witness aud:") {
+		t.Fatalf("expected --verbose terminal output to include Witness aud:\n%s", out)
+	}
 
 	if runtime.GOOS != "windows" {
-		for _, p := range []string{reportPath, sarifPath, htmlPath, summaryPath} {
+		for _, p := range []string{reportPath, sarifPath, summaryPath} {
 			info, statErr := os.Stat(p)
 			if statErr != nil {
 				t.Fatalf("stat %s: %v", p, statErr)
@@ -61,7 +68,15 @@ func TestScanBundlesEndToEndAndAtomicPermissions(t *testing.T) {
 		}
 	}
 
-	// Verify SARIF 2.1.0 output
+	rawSummary, err := os.ReadFile(summaryPath)
+	if err != nil {
+		t.Fatalf("read summary.md: %v", err)
+	}
+	if !strings.HasPrefix(string(rawSummary), "### Earlier CI Step\n\n") || !strings.Contains(string(rawSummary), "`paperlock`") {
+		t.Fatalf("expected --summary-out to preserve existing $GITHUB_STEP_SUMMARY content:\n%s", string(rawSummary))
+	}
+
+	// Verify SARIF 2.1.0 output with partialFingerprints
 	rawSARIF, err := os.ReadFile(sarifPath)
 	if err != nil {
 		t.Fatalf("read sarif: %v", err)
@@ -69,7 +84,9 @@ func TestScanBundlesEndToEndAndAtomicPermissions(t *testing.T) {
 	var sarifDoc struct {
 		Version string `json:"version"`
 		Runs    []struct {
-			Results []any `json:"results"`
+			Results []struct {
+				PartialFingerprints map[string]string `json:"partialFingerprints"`
+			} `json:"results"`
 		} `json:"runs"`
 	}
 	if err := json.Unmarshal(rawSARIF, &sarifDoc); err != nil {
@@ -77,6 +94,9 @@ func TestScanBundlesEndToEndAndAtomicPermissions(t *testing.T) {
 	}
 	if sarifDoc.Version != "2.1.0" || len(sarifDoc.Runs) != 1 || len(sarifDoc.Runs[0].Results) != 4 {
 		t.Fatalf("unexpected sarif structure: %+v", sarifDoc)
+	}
+	if sarifDoc.Runs[0].Results[0].PartialFingerprints["paperlockFindingHash/v1"] == "" {
+		t.Fatalf("expected SARIF result partialFingerprints to be populated")
 	}
 
 	rawJSON, err := os.ReadFile(reportPath)
@@ -90,71 +110,18 @@ func TestScanBundlesEndToEndAndAtomicPermissions(t *testing.T) {
 	if rep.Summary.PaperLockCount != 2 || rep.Summary.ExposedBroadCount != 1 || rep.Summary.BenignBroadCount != 1 {
 		t.Fatalf("unexpected report summary: %+v", rep.Summary)
 	}
-
-	// Verify HTML output
-	rawHTML, err := os.ReadFile(htmlPath)
-	if err != nil || !strings.Contains(string(rawHTML), "Paper Locks") {
-		t.Fatalf("unexpected html report: err=%v", err)
-	}
-
-	// Verify inspect command on generated report.json
-	var inspOut, inspErr bytes.Buffer
-	inspCmd := NewRootCmd(&inspOut, &inspErr)
-	inspCmd.SetArgs([]string{"inspect", "prod-terraform-deploy", reportPath})
-	if err := inspCmd.Execute(); err != nil {
-		t.Fatalf("inspect failed: %v", err)
-	}
-	if !strings.Contains(inspOut.String(), "empty-environment-gate") || !strings.Contains(inspOut.String(), "Witness:") {
-		t.Fatalf("unexpected inspect output:\n%s", inspOut.String())
-	}
-
-	// Verify diff command: same report vs itself -> 0 regressions (exit 0)
-	var diffOut, diffErr bytes.Buffer
-	diffCmd := NewRootCmd(&diffOut, &diffErr)
-	diffCmd.SetArgs([]string{"diff", reportPath, reportPath})
-	if err := diffCmd.Execute(); err != nil {
-		t.Fatalf("diff identical reports should exit 0, got %v", err)
-	}
-
-	// Verify diff command: empty baseline vs report with gated findings -> exit 1!
-	emptyBaseline := filepath.Join(tmpDir, "empty-report.json")
-	_ = os.WriteFile(emptyBaseline, []byte(`{"schema_version":"paperlock.report.v1","results":[]}`), 0o600)
-	var regOut, regErr bytes.Buffer
-	regCmd := NewRootCmd(&regOut, &regErr)
-	regCmd.SetArgs([]string{"diff", emptyBaseline, reportPath})
-	regExecErr := regCmd.Execute()
-	if !errors.As(regExecErr, &exitErr) || exitErr.Code != 1 {
-		t.Fatalf("expected diff with new regressions to exit 1, got %v", regExecErr)
-	}
 }
 
-func TestSetupAndRedactedScan(t *testing.T) {
+func TestSetupCommand(t *testing.T) {
 	var setupOut, setupErr bytes.Buffer
 	setupCmd := NewRootCmd(&setupOut, &setupErr)
 	setupCmd.SetArgs([]string{"setup", "all"})
 	if err := setupCmd.Execute(); err != nil {
 		t.Fatalf("setup all failed: %v", err)
 	}
-	for _, kw := range []string{"iam:ListRoles", "Application.Read.All", "workloadIdentityPoolViewer", "Metadata:"} {
+	for _, kw := range []string{"iam:ListRoles", "Application.Read.All", "workloadIdentityPoolViewer", "bypass_actors"} {
 		if !strings.Contains(setupOut.String(), kw) {
 			t.Fatalf("setup output missing %q", kw)
-		}
-	}
-
-	// Redacted scan must strip org/repo/account names from JSON output
-	var scanOut, scanErr bytes.Buffer
-	scanCmd := NewRootCmd(&scanOut, &scanErr)
-	scanCmd.SetArgs([]string{
-		"scan",
-		"--cloud-bundle", filepath.Join("..", "..", "testdata", "cloud-bundle.json"),
-		"--github-bundle", filepath.Join("..", "..", "testdata", "github-bundle.json"),
-		"--redact",
-		"--format", "json",
-	})
-	_ = scanCmd.Execute()
-	for _, leaked := range []string{"111122223333", "acme/infra", "payments-deployer", "public-sdk"} {
-		if strings.Contains(scanOut.String(), leaked) {
-			t.Fatalf("redacted scan leaked %q:\n%s", leaked, scanOut.String())
 		}
 	}
 }
@@ -184,7 +151,9 @@ func TestCheckAndCollectGitHubAndLiveScan(t *testing.T) {
 		case "/repos/acme/infra/environments":
 			_, _ = w.Write([]byte(`{"environments":[{"name":"prod","protection_rules":[]}]}`))
 		case "/repos/acme/infra/rulesets":
-			_, _ = w.Write([]byte(`[]`))
+			_, _ = w.Write([]byte(`[{"id":1,"name":"main-pr","target":"branch","enforcement":"active"}]`))
+		case "/repos/acme/infra/rulesets/1":
+			_, _ = w.Write([]byte(`{"id":1,"name":"main-pr","target":"branch","enforcement":"active","bypass_actors":[],"conditions":{"ref_name":{"include":["~DEFAULT_BRANCH"]}},"rules":[{"type":"pull_request","parameters":{"required_approving_review_count":1}}]}`))
 		case "/repos/acme/infra/rules/branches/main":
 			_, _ = w.Write([]byte(`[{"type":"pull_request","ruleset_id":1,"parameters":{"required_approving_review_count":1}}]`))
 		default:

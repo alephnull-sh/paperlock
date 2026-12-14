@@ -51,3 +51,24 @@ func WriteFileAtomic(path string, data []byte) error {
 	cleanup = false
 	return nil
 }
+
+// AppendFile writes data by appending to path (creating it with 0600 permissions
+// if absent). Safe for $GITHUB_STEP_SUMMARY and non-renameable special files.
+func AppendFile(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create summary directory %s: %w", dir, err)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return fmt.Errorf("open %s for append: %w", path, err)
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("append %s: %w", path, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close %s: %w", path, err)
+	}
+	return nil
+}

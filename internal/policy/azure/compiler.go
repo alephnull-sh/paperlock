@@ -53,17 +53,19 @@ func (r *azureRule) Evaluate(bag domain.ClaimBag) (bool, error) {
 	if !strings.EqualFold(strings.TrimRight(bag.Issuer, "/"), domain.GitHubActionsIssuer) {
 		return false, nil
 	}
-	if len(r.audiences) > 0 {
-		matchedAud := false
-		for _, reqAud := range bag.Audiences {
-			if slices.Contains(r.audiences, reqAud) {
-				matchedAud = true
-				break
-			}
+	effectiveAuds := r.audiences
+	if len(effectiveAuds) == 0 {
+		effectiveAuds = []string{DefaultAzureAudience}
+	}
+	matchedAud := false
+	for _, reqAud := range bag.Audiences {
+		if slices.Contains(effectiveAuds, reqAud) {
+			matchedAud = true
+			break
 		}
-		if !matchedAud {
-			return false, nil
-		}
+	}
+	if !matchedAud {
+		return false, nil
 	}
 	if r.exactSub != nil {
 		return bag.Subject == *r.exactSub, nil
@@ -118,8 +120,14 @@ func compileCredential(idx int, cred domain.AzureFederatedCredential) *azureRule
 			r.compileErr = err
 			return r
 		}
+		selectors, opaqueReason, dnfErr := extractFFICSelectors(ast)
+		if dnfErr != nil {
+			r.compileErr = dnfErr
+			return r
+		}
 		r.fficAST = ast
-		r.hints.Selectors = extractFFICSelectors(ast)
+		r.hints.Selectors = selectors
+		r.hints.OpaqueConstraintReason = opaqueReason
 		return r
 	}
 

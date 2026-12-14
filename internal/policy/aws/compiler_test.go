@@ -65,7 +65,6 @@ func TestCompile_StringLikeUnanchoredSiblingAndDenyOverride(t *testing.T) {
 		t.Fatalf("expected IsUnanchoredRepoPrefix=true, got %+v", hints.Selectors)
 	}
 
-	// Sibling repo `acme/app-sandbox` matches `repo:acme/app*`!
 	siblingBag := domain.NewClaimBag(
 		domain.GitHubActionsIssuer,
 		"repo:acme/app-sandbox:ref:refs/heads/feature",
@@ -77,7 +76,6 @@ func TestCompile_StringLikeUnanchoredSiblingAndDenyOverride(t *testing.T) {
 		t.Fatalf("expected sibling repo to match StringLike prefix: ok=%v err=%v", ok, err)
 	}
 
-	// Explicitly denied repo `acme/app-blocked` is rejected by Deny statement!
 	blockedBag := domain.NewClaimBag(
 		domain.GitHubActionsIssuer,
 		"repo:acme/app-blocked:ref:refs/heads/main",
@@ -87,6 +85,99 @@ func TestCompile_StringLikeUnanchoredSiblingAndDenyOverride(t *testing.T) {
 	ok, err = rule.Evaluate(blockedBag)
 	if err != nil || ok {
 		t.Fatalf("expected Deny statement to reject acme/app-blocked: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestCompile_MultiValueConditionArraysExpandAllSelectors(t *testing.T) {
+	rawDoc := `{
+		"Version": "2012-10-17",
+		"Statement": [{
+			"Effect": "Allow",
+			"Principal": {"Federated": "arn:aws:iam::111122223333:oidc-provider/token.actions.githubusercontent.com"},
+			"Action": "sts:AssumeRoleWithWebIdentity",
+			"Condition": {
+				"StringEquals": {
+					"token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+					"token.actions.githubusercontent.com:repository": ["acme/locked-prod", "acme/unprotected-sandbox"],
+					"token.actions.githubusercontent.com:environment": ["prod", "dev"]
+				}
+			}
+		}]
+	}`
+
+	rules, err := Compile(&domain.AWSRoleTrust{
+		RoleARN:                  "arn:aws:iam::111122223333:role/multi-array",
+		AssumeRolePolicyDocument: json.RawMessage(rawDoc),
+	})
+	if err != nil || len(rules) != 1 {
+		t.Fatalf("Compile failed: err=%v len=%d", err, len(rules))
+	}
+	sels := rules[0].Hints().Selectors
+	if len(sels) != 4 {
+		t.Fatalf("expected 4 cartesian selectors (2 repos x 2 envs), got %d: %+v", len(sels), sels)
+	}
+	foundSandboxDev := false
+	for _, s := range sels {
+		if s.Repo == "acme/unprotected-sandbox" && s.Environment == "dev" {
+			foundSandboxDev = true
+		}
+	}
+	if !foundSandboxDev {
+		t.Fatalf("expected (acme/unprotected-sandbox, dev) branch to be extracted, got %+v", sels)
+	}
+}
+
+func TestCompile_WildcardAudienceAndProviderClientIDMismatch(t *testing.T) {
+	wildcardAudDoc := `{
+		"Version": "2012-10-17",
+		"Statement": [{
+			"Effect": "Allow",
+			"Principal": {"Federated": "arn:aws:iam::111122223333:oidc-provider/token.actions.githubusercontent.com"},
+			"Action": "sts:AssumeRoleWithWebIdentity",
+			"Condition": {
+				"StringLike": {
+					"token.actions.githubusercontent.com:aud": "*",
+					"token.actions.githubusercontent.com:sub": "repo:acme/infra:environment:prod"
+				}
+			}
+		}]
+	}`
+	rules, err := Compile(&domain.AWSRoleTrust{
+		RoleARN:                  "arn:aws:iam::111122223333:role/wild-aud",
+		AssumeRolePolicyDocument: json.RawMessage(wildcardAudDoc),
+	})
+	if err != nil || len(rules) != 1 {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	if !rules[0].Hints().MissingAudienceCheck || rules[0].Hints().LooseAudiencePattern != "*" {
+		t.Fatalf("expected StringLike aud='*' to trigger MissingAudienceCheck, got %+v", rules[0].Hints())
+	}
+
+	// ProviderClientIDs mismatch: role requires aud="custom-rp" while IAM OIDC provider only lists "sts.amazonaws.com"
+	mismatchDoc := `{
+		"Version": "2012-10-17",
+		"Statement": [{
+			"Effect": "Allow",
+			"Principal": {"Federated": "arn:aws:iam::111122223333:oidc-provider/token.actions.githubusercontent.com"},
+			"Action": "sts:AssumeRoleWithWebIdentity",
+			"Condition": {
+				"StringEquals": {
+					"token.actions.githubusercontent.com:aud": "custom-rp",
+					"token.actions.githubusercontent.com:sub": "repo:acme/infra:environment:prod"
+				}
+			}
+		}]
+	}`
+	mRules, err := Compile(&domain.AWSRoleTrust{
+		RoleARN:                  "arn:aws:iam::111122223333:role/mismatch-aud",
+		AssumeRolePolicyDocument: json.RawMessage(mismatchDoc),
+		ProviderClientIDs:        []string{"sts.amazonaws.com"},
+	})
+	if err != nil || len(mRules) != 1 {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	if mRules[0].Hints().AudienceMismatchReason == "" {
+		t.Fatalf("expected AudienceMismatchReason when trust policy aud is absent from ProviderClientIDs")
 	}
 }
 
@@ -123,12 +214,11 @@ func TestCompile_ForAllValuesVacuousTruthBypass(t *testing.T) {
 		t.Fatalf("expected 2 vacuous keys, got %v", rule.Hints().VacuousKeys)
 	}
 
-	// Token with NO `environment` claim passes `ForAllValues:StringEquals` on `environment`!
 	noEnvBag := domain.NewClaimBag(
 		domain.GitHubActionsIssuer,
 		"repo:acme/prod:environment:production",
 		[]string{"sts.amazonaws.com"},
-		map[string]any{}, // `environment` absent!
+		map[string]any{},
 	)
 	ok, err := rule.Evaluate(noEnvBag)
 	if err != nil || !ok {
