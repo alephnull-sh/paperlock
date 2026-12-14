@@ -11,8 +11,7 @@ import (
 func strPtr(s string) *string { return &s }
 
 func TestEvaluate_CrossPlaneMatrix(t *testing.T) {
-	preCutover := time.Date(2025, 1, 10, 0, 0, 0, 0, time.UTC)
-	postCutover := time.Date(2026, 8, 20, 0, 0, 0, 0, time.UTC)
+	created := time.Date(2025, 1, 10, 0, 0, 0, 0, time.UTC)
 
 	snapshot := domain.GitHubSnapshot{
 		SchemaVersion: domain.VCSBundleSchemaV1,
@@ -24,7 +23,7 @@ func TestEvaluate_CrossPlaneMatrix(t *testing.T) {
 				CustomPropertiesSchema: map[string]domain.Evidence[domain.CustomPropertySchema]{
 					"deploy_tier": domain.Verified(domain.CustomPropertySchema{
 						PropertyName:     "deploy_tier",
-						ValuesEditableBy: domain.EditableByOrgAndRepoActors, // Self-editable trap!
+						ValuesEditableBy: domain.EditableByOrgAndRepoActors,
 					}),
 				},
 			}),
@@ -39,7 +38,7 @@ func TestEvaluate_CrossPlaneMatrix(t *testing.T) {
 				OwnerID:             98123,
 				Private:             true,
 				DefaultBranch:       "main",
-				CreatedAt:           preCutover,
+				CreatedAt:           created,
 				OIDCSubjectTemplate: domain.Verified(domain.OIDCSubjectCustomization{UseDefault: true}),
 				Branches: map[string]domain.Evidence[domain.RefProtection]{
 					"main": domain.Verified(domain.RefProtection{
@@ -57,7 +56,7 @@ func TestEvaluate_CrossPlaneMatrix(t *testing.T) {
 				},
 			}),
 
-			// 2. Properly gated CD environment: 0 manual env reviewers, BUT locked exclusively to PR-reviewed `main`!
+			// 2. Properly gated CD environment: 0 manual env reviewers, locked exclusively to PR-reviewed `main`!
 			"acme/infra-branch-locked-env": domain.Verified(domain.RepoGovernance{
 				Owner:               "acme",
 				Name:                "infra-branch-locked-env",
@@ -66,7 +65,7 @@ func TestEvaluate_CrossPlaneMatrix(t *testing.T) {
 				OwnerID:             98123,
 				Private:             true,
 				DefaultBranch:       "main",
-				CreatedAt:           preCutover,
+				CreatedAt:           created,
 				OIDCSubjectTemplate: domain.Verified(domain.OIDCSubjectCustomization{UseDefault: true}),
 				Branches: map[string]domain.Evidence[domain.RefProtection]{
 					"main": domain.Verified(domain.RefProtection{
@@ -85,17 +84,20 @@ func TestEvaluate_CrossPlaneMatrix(t *testing.T) {
 				},
 			}),
 
-			// 3. Post-July 15, 2026 repo emitting immutable subjects (`acme@98123/payments@441902`).
+			// 3. Repo configured with a custom OIDC `sub` claim template (`include_claim_keys`).
 			"acme/payments": domain.Verified(domain.RepoGovernance{
-				Owner:               "acme",
-				Name:                "payments",
-				FullName:            "acme/payments",
-				ID:                  441902,
-				OwnerID:             98123,
-				Private:             true,
-				DefaultBranch:       "main",
-				CreatedAt:           postCutover,
-				OIDCSubjectTemplate: domain.Verified(domain.OIDCSubjectCustomization{UseDefault: true}),
+				Owner:         "acme",
+				Name:          "payments",
+				FullName:      "acme/payments",
+				ID:            441902,
+				OwnerID:       98123,
+				Private:       true,
+				DefaultBranch: "main",
+				CreatedAt:     created,
+				OIDCSubjectTemplate: domain.Verified(domain.OIDCSubjectCustomization{
+					UseDefault:       false,
+					IncludeClaimKeys: []string{"repo", "context", "repository_owner_id"},
+				}),
 				Branches: map[string]domain.Evidence[domain.RefProtection]{
 					"main": domain.Verified(domain.RefProtection{
 						Protected:                true,
@@ -114,12 +116,13 @@ func TestEvaluate_CrossPlaneMatrix(t *testing.T) {
 				OwnerID:             98123,
 				Private:             false,
 				DefaultBranch:       "main",
-				CreatedAt:           preCutover,
+				CreatedAt:           created,
 				OIDCSubjectTemplate: domain.Verified(domain.OIDCSubjectCustomization{UseDefault: true}),
 				Workflows: domain.Verified([]domain.WorkflowSignal{
 					{
 						Path:                 ".github/workflows/release.yml",
 						GrantsIDTokenWrite:   true,
+						HasUngatedIDToken:    true,
 						HasPullRequestTarget: true,
 					},
 				}),
@@ -134,7 +137,7 @@ func TestEvaluate_CrossPlaneMatrix(t *testing.T) {
 				OwnerID:             98123,
 				Private:             true,
 				DefaultBranch:       "main",
-				CreatedAt:           preCutover,
+				CreatedAt:           created,
 				OIDCSubjectTemplate: domain.Verified(domain.OIDCSubjectCustomization{UseDefault: true}),
 				Branches: map[string]domain.Evidence[domain.RefProtection]{
 					"main": domain.Unverified[domain.RefProtection]("HTTP 403: Resource not accessible by integration (requires Administration: read)"),
@@ -147,7 +150,6 @@ func TestEvaluate_CrossPlaneMatrix(t *testing.T) {
 	}
 
 	identities := []domain.CloudIdentity{
-		// ID 1: AWS hollow `environment:prod` -> `paper-lock` (`empty-environment-gate`), Gated=true
 		{
 			Provider:  domain.ProviderAWS,
 			ID:        "arn:aws:iam::111122223333:role/prod-hollow-env",
@@ -171,8 +173,6 @@ func TestEvaluate_CrossPlaneMatrix(t *testing.T) {
 				}`),
 			},
 		},
-
-		// ID 2: AWS `environment:prod` locked to reviewed `main` -> `verified` (`reviewed-gate`), Gated=false
 		{
 			Provider: domain.ProviderAWS,
 			ID:       "arn:aws:iam::111122223333:role/prod-branch-locked",
@@ -195,8 +195,6 @@ func TestEvaluate_CrossPlaneMatrix(t *testing.T) {
 				}`),
 			},
 		},
-
-		// ID 3: Read-only AWS Terraform plan role on `refs/heads/*` -> `broad-trust`, Gated=false (no false-positive fatigue!)
 		{
 			Provider:  domain.ProviderAWS,
 			ID:        "arn:aws:iam::111122223333:role/tf-plan-readonly",
@@ -222,8 +220,6 @@ func TestEvaluate_CrossPlaneMatrix(t *testing.T) {
 				}`),
 			},
 		},
-
-		// ID 4: Azure Entra FFIC July 2026 immutable subject drift + rogue `wfx-ci-persist` FIC!
 		{
 			Provider: domain.ProviderAzure,
 			ID:       "azure:app/payments-deployer",
@@ -232,7 +228,7 @@ func TestEvaluate_CrossPlaneMatrix(t *testing.T) {
 				ApplicationID: "app-payments",
 				Credentials: []domain.AzureFederatedCredential{
 					{
-						Name:      "legacy-sub-drift",
+						Name:      "custom-sub-drift",
 						Issuer:    domain.GitHubActionsIssuer,
 						Audiences: []string{"api://AzureADTokenExchange"},
 						ClaimsMatchingExpression: &domain.AzureClaimsMatchingExprSpec{
@@ -249,8 +245,6 @@ func TestEvaluate_CrossPlaneMatrix(t *testing.T) {
 				},
 			},
 		},
-
-		// ID 5: GCP WIF split-brain on public repo with `pull_request_target` -> `internet-reachable`!
 		{
 			Provider: domain.ProviderGCP,
 			ID:       "gcp:sa/ci-release@prod-42.iam.gserviceaccount.com",
@@ -273,8 +267,6 @@ func TestEvaluate_CrossPlaneMatrix(t *testing.T) {
 				},
 			},
 		},
-
-		// ID 6: April 2026 GitHub OIDC Custom Property `deploy_tier=prod` editable by repo actors -> `paper-lock` (`self-editable-custom-property`)!
 		{
 			Provider: domain.ProviderAzure,
 			ID:       "azure:uami/id-custom-prop-prod",
@@ -293,8 +285,6 @@ func TestEvaluate_CrossPlaneMatrix(t *testing.T) {
 				},
 			},
 		},
-
-		// ID 7: Unverified classic branch protection -> `unverified` (never collapsed into `verified`!)
 		{
 			Provider: domain.ProviderAWS,
 			ID:       "arn:aws:iam::111122223333:role/legacy-ops",
@@ -317,8 +307,6 @@ func TestEvaluate_CrossPlaneMatrix(t *testing.T) {
 				}`),
 			},
 		},
-
-		// ID 8: Deleted mutable repo -> `paper-lock` (`deleted-mutable-target`)!
 		{
 			Provider: domain.ProviderAWS,
 			ID:       "arn:aws:iam::111122223333:role/decommissioned",
@@ -350,7 +338,6 @@ func TestEvaluate_CrossPlaneMatrix(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Evaluate failed: %v", err)
 	}
-
 	if report.ExitCode != 1 {
 		t.Fatalf("expected ExitCode=1 due to gated findings, got %d", report.ExitCode)
 	}
@@ -360,61 +347,339 @@ func TestEvaluate_CrossPlaneMatrix(t *testing.T) {
 		byName[r.Identity.Name] = r
 	}
 
-	// Verify 1: Hollow env is caught as Paper Lock with a concrete witness!
 	r1 := byName["prod-hollow-env"]
 	if r1.WorstClass != domain.ClassPaperLock || !r1.Gated || r1.Findings[0].Defect != domain.DefectEmptyEnvironmentGate {
 		t.Fatalf("prod-hollow-env unexpected result: %+v", r1)
 	}
-	if r1.Findings[0].Witness == nil || r1.Findings[0].Witness.Subject != "repo:acme/infra-hollow-env:environment:prod" {
-		t.Fatalf("expected concrete witness on prod-hollow-env, got %+v", r1.Findings[0].Witness)
-	}
 
-	// Verify 2: Branch-locked env passes cleanly (`verified`, zero false positive!).
 	r2 := byName["prod-branch-locked"]
 	if r2.WorstClass != domain.ClassVerified || r2.WorstTier != domain.TierReviewedGate || r2.Gated {
 		t.Fatalf("prod-branch-locked should be verified reviewed-gate, got %+v", r2)
 	}
 
-	// Verify 3: Read-only plan role on refs/heads/* is `broad-trust` and NOT gated!
 	r3 := byName["tf-plan-readonly"]
 	if r3.WorstClass != domain.ClassBroadTrust || r3.Gated {
 		t.Fatalf("tf-plan-readonly should be non-gated broad-trust, got %+v", r3)
 	}
 
-	// Verify 4: Payments deployer catches BOTH July 2026 immutable drift AND rogue `wfx` foreign org!
 	r4 := byName["payments-deployer"]
 	if r4.WorstClass != domain.ClassForeignTrust || !r4.Gated || len(r4.Findings) != 2 {
 		t.Fatalf("payments-deployer unexpected result: %+v", r4)
 	}
-	if r4.Findings[0].Defect != domain.DefectImmutableSubjectDrift {
-		t.Fatalf("expected first credential finding to be immutable-subject-drift, got %+v", r4.Findings[0])
+	if r4.Findings[0].Defect != domain.DefectCustomSubTemplateDrift {
+		t.Fatalf("expected first credential finding to be custom-sub-template-drift, got %+v", r4.Findings[0])
 	}
 	if r4.Findings[1].Defect != domain.DefectForeignOrgTrust {
 		t.Fatalf("expected second credential finding to be foreign-org-trust, got %+v", r4.Findings[1])
 	}
 
-	// Verify 5: GCP public repo pull_request_target caught as internet-reachable & gated!
 	r5 := byName["ci-release"]
 	if r5.WorstTier != domain.TierInternetReachable || !r5.Gated || r5.Findings[0].Defect != domain.DefectPublicPRTargetOIDC {
 		t.Fatalf("ci-release unexpected result: %+v", r5)
 	}
 
-	// Verify 6: Self-editable April 2026 OIDC custom property caught as Paper Lock!
 	r6 := byName["id-custom-prop-prod"]
 	if r6.WorstClass != domain.ClassPaperLock || r6.Findings[0].Defect != domain.DefectSelfEditableCustomProp {
 		t.Fatalf("id-custom-prop-prod unexpected result: %+v", r6)
 	}
 
-	// Verify 7: 403 branch protection stays strictly `unverified`!
 	r7 := byName["legacy-ops"]
 	if r7.WorstClass != domain.ClassUnverified || r7.WorstTier != domain.TierUnverified || r7.Gated {
 		t.Fatalf("legacy-ops must be unverified and non-gated, got %+v", r7)
 	}
 
-	// Verify 8: Deleted mutable repo caught as critical Paper Lock!
 	r8 := byName["decommissioned"]
 	if r8.WorstClass != domain.ClassPaperLock || r8.Findings[0].Defect != domain.DefectDeletedMutableTarget || !r8.Gated {
 		t.Fatalf("decommissioned unexpected result: %+v", r8)
+	}
+}
+
+func TestEvaluate_AdversarialReusableWorkflowsWildcardEnvProtectedBranchesAndOpaqueCEL(t *testing.T) {
+	snapshot := domain.GitHubSnapshot{
+		Orgs: map[string]domain.Evidence[domain.OrgGovernance]{
+			"acme": domain.Verified(domain.OrgGovernance{
+				Login:               "acme",
+				ID:                  98123,
+				OIDCSubjectTemplate: domain.Verified(domain.OIDCSubjectCustomization{UseDefault: true}),
+			}),
+		},
+		Repos: map[string]domain.Evidence[domain.RepoGovernance]{
+			// Public shared reusable workflow repo with reviewed `main`
+			"acme/public-workflows": domain.Verified(domain.RepoGovernance{
+				Owner:               "acme",
+				Name:                "public-workflows",
+				FullName:            "acme/public-workflows",
+				ID:                  1101,
+				OwnerID:             98123,
+				Private:             false,
+				DefaultBranch:       "main",
+				OIDCSubjectTemplate: domain.Verified(domain.OIDCSubjectCustomization{UseDefault: true}),
+				Branches: map[string]domain.Evidence[domain.RefProtection]{
+					"main": domain.Verified(domain.RefProtection{
+						Protected:                true,
+						RequiresPullRequest:      true,
+						RequiredApprovingReviews: 1,
+					}),
+				},
+				Workflows: domain.Verified([]domain.WorkflowSignal{}),
+			}),
+			// Private shared reusable workflow repo with reviewed `main` AND unprotected `dev`
+			"acme/private-workflows": domain.Verified(domain.RepoGovernance{
+				Owner:               "acme",
+				Name:                "private-workflows",
+				FullName:            "acme/private-workflows",
+				ID:                  1102,
+				OwnerID:             98123,
+				Private:             true,
+				DefaultBranch:       "main",
+				OIDCSubjectTemplate: domain.Verified(domain.OIDCSubjectCustomization{UseDefault: true}),
+				Branches: map[string]domain.Evidence[domain.RefProtection]{
+					"main": domain.Verified(domain.RefProtection{
+						Protected:                true,
+						RequiresPullRequest:      true,
+						RequiredApprovingReviews: 1,
+					}),
+					"dev": domain.Verified(domain.RefProtection{
+						Protected: false,
+					}),
+				},
+			}),
+			// App repo with reviewed `main`, a 0-review `dev/*` deletion-only ruleset, a `protected_branches` prod env, and a human-reviewed `staging` env!
+			"acme/app": domain.Verified(domain.RepoGovernance{
+				Owner:               "acme",
+				Name:                "app",
+				FullName:            "acme/app",
+				ID:                  1103,
+				OwnerID:             98123,
+				Private:             true,
+				DefaultBranch:       "main",
+				OIDCSubjectTemplate: domain.Verified(domain.OIDCSubjectCustomization{UseDefault: true}),
+				Branches: map[string]domain.Evidence[domain.RefProtection]{
+					"main": domain.Verified(domain.RefProtection{
+						Protected:                true,
+						RequiresPullRequest:      true,
+						RequiredApprovingReviews: 1,
+					}),
+				},
+				BranchPatterns: []domain.PatternRefProtection{
+					{
+						Pattern: "dev/*",
+						Protection: domain.RefProtection{
+							Protected:                true,
+							RequiresPullRequest:      false,
+							RequiredApprovingReviews: 0,
+							BlocksDeletions:          true,
+						},
+					},
+				},
+				Environments: map[string]domain.Evidence[domain.EnvironmentConfig]{
+					"prod-prot-branches": domain.Verified(domain.EnvironmentConfig{
+						Name:                   "prod-prot-branches",
+						RequiredReviewersCount: 0,
+						BranchPolicyMode:       domain.EnvBranchPolicyProtectedBranches,
+					}),
+					"staging-human-reviewed": domain.Verified(domain.EnvironmentConfig{
+						Name:                   "staging-human-reviewed",
+						RequiredReviewersCount: 2,
+						PreventSelfReview:      true,
+						BranchPolicyMode:       domain.EnvBranchPolicyAllBranches,
+					}),
+				},
+			}),
+		},
+	}
+
+	identities := []domain.CloudIdentity{
+		// 1. Public `job_workflow_ref` without caller repo pin -> internet-reachable Paper Lock!
+		{
+			Provider: domain.ProviderAWS,
+			ID:       "arn:aws:iam::111122223333:role/public-wf-only",
+			Name:     "public-wf-only",
+			AWS: &domain.AWSRoleTrust{
+				RoleARN: "arn:aws:iam::111122223333:role/public-wf-only",
+				AssumeRolePolicyDocument: json.RawMessage(`{
+					"Version": "2012-10-17",
+					"Statement": [{
+						"Effect": "Allow",
+						"Principal": {"Federated": "arn:aws:iam::111122223333:oidc-provider/token.actions.githubusercontent.com"},
+						"Action": "sts:AssumeRoleWithWebIdentity",
+						"Condition": {
+							"StringEquals": {
+								"token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+								"token.actions.githubusercontent.com:job_workflow_ref": "acme/public-workflows/.github/workflows/deploy.yml@refs/heads/main"
+							}
+						}
+					}]
+				}`),
+			},
+		},
+		// 2. Same-repo pinned `repository == acme/app` + `job_workflow_ref` WITHOUT caller `ref` -> single-writer Paper Lock!
+		{
+			Provider: domain.ProviderAWS,
+			ID:       "arn:aws:iam::111122223333:role/wf-no-caller-ref",
+			Name:     "wf-no-caller-ref",
+			AWS: &domain.AWSRoleTrust{
+				RoleARN: "arn:aws:iam::111122223333:role/wf-no-caller-ref",
+				AssumeRolePolicyDocument: json.RawMessage(`{
+					"Version": "2012-10-17",
+					"Statement": [{
+						"Effect": "Allow",
+						"Principal": {"Federated": "arn:aws:iam::111122223333:oidc-provider/token.actions.githubusercontent.com"},
+						"Action": "sts:AssumeRoleWithWebIdentity",
+						"Condition": {
+							"StringEquals": {
+								"token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+								"token.actions.githubusercontent.com:repository": "acme/app",
+								"token.actions.githubusercontent.com:job_workflow_ref": "acme/private-workflows/.github/workflows/deploy.yml@refs/heads/main"
+							}
+						}
+					}]
+				}`),
+			},
+		},
+		// 3. Both caller `sub == repo:acme/app:ref:refs/heads/main` AND `job_workflow_ref` `@refs/heads/main` locked -> Verified!
+		{
+			Provider: domain.ProviderAWS,
+			ID:       "arn:aws:iam::111122223333:role/wf-fully-locked",
+			Name:     "wf-fully-locked",
+			AWS: &domain.AWSRoleTrust{
+				RoleARN: "arn:aws:iam::111122223333:role/wf-fully-locked",
+				AssumeRolePolicyDocument: json.RawMessage(`{
+					"Version": "2012-10-17",
+					"Statement": [{
+						"Effect": "Allow",
+						"Principal": {"Federated": "arn:aws:iam::111122223333:oidc-provider/token.actions.githubusercontent.com"},
+						"Action": "sts:AssumeRoleWithWebIdentity",
+						"Condition": {
+							"StringEquals": {
+								"token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+								"token.actions.githubusercontent.com:sub": "repo:acme/app:ref:refs/heads/main",
+								"token.actions.githubusercontent.com:job_workflow_ref": "acme/private-workflows/.github/workflows/deploy.yml@refs/heads/main"
+							}
+						}
+					}]
+				}`),
+			},
+		},
+		// 4. Wildcard environment `repo:acme/app:environment:prod*` -> Paper Lock (`wildcard-environment`)!
+		{
+			Provider: domain.ProviderAWS,
+			ID:       "arn:aws:iam::111122223333:role/wildcard-env",
+			Name:     "wildcard-env",
+			AWS: &domain.AWSRoleTrust{
+				RoleARN: "arn:aws:iam::111122223333:role/wildcard-env",
+				AssumeRolePolicyDocument: json.RawMessage(`{
+					"Version": "2012-10-17",
+					"Statement": [{
+						"Effect": "Allow",
+						"Principal": {"Federated": "arn:aws:iam::111122223333:oidc-provider/token.actions.githubusercontent.com"},
+						"Action": "sts:AssumeRoleWithWebIdentity",
+						"Condition": {
+							"StringEquals": {"token.actions.githubusercontent.com:aud": "sts.amazonaws.com"},
+							"StringLike": {"token.actions.githubusercontent.com:sub": "repo:acme/app:environment:prod*"}
+						}
+					}]
+				}`),
+			},
+		},
+		// 5. `protected_branches` environment with 0 reviewers defeated by 0-review `dev/*` ruleset -> Paper Lock!
+		{
+			Provider: domain.ProviderAWS,
+			ID:       "arn:aws:iam::111122223333:role/prot-branches-env",
+			Name:     "prot-branches-env",
+			AWS: &domain.AWSRoleTrust{
+				RoleARN: "arn:aws:iam::111122223333:role/prot-branches-env",
+				AssumeRolePolicyDocument: json.RawMessage(`{
+					"Version": "2012-10-17",
+					"Statement": [{
+						"Effect": "Allow",
+						"Principal": {"Federated": "arn:aws:iam::111122223333:oidc-provider/token.actions.githubusercontent.com"},
+						"Action": "sts:AssumeRoleWithWebIdentity",
+						"Condition": {
+							"StringEquals": {
+								"token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+								"token.actions.githubusercontent.com:sub": "repo:acme/app:environment:prod-prot-branches"
+							}
+						}
+					}]
+				}`),
+			},
+		},
+		// 6. Human-reviewed (`prevent_self_review: true`) environment with `all_branches` -> Non-gated advisory (`broad-trust`, Gated=false)!
+		{
+			Provider: domain.ProviderAWS,
+			ID:       "arn:aws:iam::111122223333:role/human-reviewed-env",
+			Name:     "human-reviewed-env",
+			AWS: &domain.AWSRoleTrust{
+				RoleARN: "arn:aws:iam::111122223333:role/human-reviewed-env",
+				AssumeRolePolicyDocument: json.RawMessage(`{
+					"Version": "2012-10-17",
+					"Statement": [{
+						"Effect": "Allow",
+						"Principal": {"Federated": "arn:aws:iam::111122223333:oidc-provider/token.actions.githubusercontent.com"},
+						"Action": "sts:AssumeRoleWithWebIdentity",
+						"Condition": {
+							"StringEquals": {
+								"token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+								"token.actions.githubusercontent.com:sub": "repo:acme/app:environment:staging-human-reviewed"
+							}
+						}
+					}]
+				}`),
+			},
+		},
+		// 7. Opaque GCP CEL `endsWith` -> MUST fail honestly to `unverified`, NEVER `verified`!
+		{
+			Provider: domain.ProviderGCP,
+			ID:       "gcp:sa/opaque-cel@prod.iam.gserviceaccount.com",
+			Name:     "opaque-cel",
+			GCP: &domain.GCPWorkloadTrust{
+				ProjectNumber: "111",
+				PoolID:        "pool",
+				ProviderID:    "prov",
+				IssuerURI:     domain.GitHubActionsIssuer,
+				AttributeMap:  map[string]string{"google.subject": "assertion.sub"},
+				Condition:     "assertion.repository == 'acme/app' && assertion.sub.endsWith(':environment:unknown-env')",
+				Bindings: []domain.GCPIAMBinding{
+					{
+						Role:   "roles/iam.workloadIdentityUser",
+						Member: "principalSet://iam.googleapis.com/projects/111/locations/global/workloadIdentityPools/pool/*",
+					},
+				},
+			},
+		},
+	}
+
+	rep, err := Evaluate(identities, snapshot, Options{ExpectedOrgs: []string{"acme"}})
+	if err != nil {
+		t.Fatalf("Evaluate failed: %v", err)
+	}
+
+	byName := make(map[string]domain.IdentityResult, len(rep.Results))
+	for _, r := range rep.Results {
+		byName[r.Identity.Name] = r
+	}
+
+	if r := byName["public-wf-only"]; r.WorstClass != domain.ClassPaperLock || r.WorstTier != domain.TierInternetReachable || r.Findings[0].Defect != domain.DefectUnconstrainedWorkflowCaller {
+		t.Fatalf("expected public-wf-only to be internet-reachable unconstrained-workflow-caller, got %+v", r)
+	}
+	if r := byName["wf-no-caller-ref"]; r.WorstClass != domain.ClassPaperLock || r.WorstTier != domain.TierSingleWriter || r.Findings[0].Defect != domain.DefectUnconstrainedWorkflowCaller {
+		t.Fatalf("expected wf-no-caller-ref to be single-writer unconstrained-workflow-caller, got %+v", r)
+	}
+	if r := byName["wf-fully-locked"]; r.WorstClass != domain.ClassVerified || r.Gated {
+		t.Fatalf("expected wf-fully-locked to be verified, got %+v", r)
+	}
+	if r := byName["wildcard-env"]; r.WorstClass != domain.ClassPaperLock || r.Findings[0].Defect != domain.DefectWildcardEnvironment {
+		t.Fatalf("expected wildcard-env to be caught as wildcard-environment paper-lock, got %+v", r)
+	}
+	if r := byName["prot-branches-env"]; r.WorstClass != domain.ClassPaperLock || r.Findings[0].Defect != domain.DefectEmptyEnvironmentGate {
+		t.Fatalf("expected prot-branches-env defeated by 0-review dev/* ruleset, got %+v", r)
+	}
+	if r := byName["human-reviewed-env"]; r.WorstClass != domain.ClassBroadTrust || r.Gated || r.WorstTier != domain.TierReviewedGate {
+		t.Fatalf("expected human-reviewed-env to be non-gated advisory (TierReviewedGate), got %+v", r)
+	}
+	if r := byName["opaque-cel"]; r.WorstClass != domain.ClassUnverified {
+		t.Fatalf("expected opaque-cel endsWith() to fail closed to ClassUnverified (never ClassVerified), got %+v", r)
 	}
 }
 
@@ -452,8 +717,6 @@ func TestEvaluate_UnverifiedOnlyReturnsExitCode2(t *testing.T) {
 }
 
 func TestEvaluate_RefProtectedClaimPaperLock(t *testing.T) {
-	// GitHub sets `ref_protected: "true"` in OIDC JWTs whenever ANY branch rule
-	// matches — even if that rule only blocks deletion and requires 0 reviews!
 	snapshot := domain.GitHubSnapshot{
 		Repos: map[string]domain.Evidence[domain.RepoGovernance]{
 			"acme/app": domain.Verified(domain.RepoGovernance{

@@ -30,12 +30,12 @@ var reservedClaims = map[string]struct{}{
 }
 
 // SubjectMode controls whether token synthesis uses the repo's actual resolved
-// OIDC subject format or forces legacy/immutable formatting (for drift checks).
+// OIDC subject template or forces default/immutable formatting (for drift checks).
 type SubjectMode int
 
 const (
 	SubjectModeAuto SubjectMode = iota
-	SubjectModeForceLegacy
+	SubjectModeForceDefault
 	SubjectModeForceImmutable
 )
 
@@ -50,33 +50,14 @@ type TokenParams struct {
 	RefType           string // "branch" or "tag"
 	Environment       string // optional GitHub Actions Environment name
 	EventName         string // e.g. "push", "pull_request", "pull_request_target", "workflow_dispatch"
-	WorkflowPath      string // e.g. ".github/workflows/deploy.yml"
+	WorkflowPath      string // e.g. ".github/workflows/deploy.yml" (same-repo workflow)
 	WorkflowRef       string // defaults to Ref if empty
+	JobWorkflowRef    string // optional explicit cross-repo reusable workflow ref ("org/shared/.github/workflows/w.yml@refs/heads/main")
 	RunnerEnvironment string // defaults to "github-hosted"
 	CustomProperties  map[string]string
 	Mode              SubjectMode
 	RepoGov           *domain.RepoGovernance
 	OrgGov            *domain.OrgGovernance
-}
-
-// UsesImmutableSubject determines whether a repository emits GitHub's July 15,
-// 2026 immutable `repo:OWNER@OWNER_ID/REPO@REPO_ID:...` subject format.
-func UsesImmutableSubject(repo *domain.RepoGovernance, org *domain.OrgGovernance) bool {
-	if repo != nil && repo.ImmutableSubjectOptIn != nil {
-		return *repo.ImmutableSubjectOptIn
-	}
-	if org != nil && org.ImmutableSubjectOptIn != nil {
-		return *org.ImmutableSubjectOptIn
-	}
-	if repo != nil {
-		if repo.RenamedAfterImmutableCutover {
-			return true
-		}
-		if !repo.CreatedAt.IsZero() && !repo.CreatedAt.Before(domain.ImmutableSubjectCutoverUTC) {
-			return true
-		}
-	}
-	return false
 }
 
 // ResolveSubjectTemplate determines the effective OIDC `sub` claim customization
@@ -102,7 +83,8 @@ func ResolveSubjectTemplate(repo *domain.RepoGovernance, org *domain.OrgGovernan
 }
 
 // SynthesizeToken builds a canonical OIDC ClaimBag mirroring GitHub Actions'
-// exact JWT minting semantics.
+// exact JWT minting semantics, including cross-repository reusable workflow calls
+// where `job_workflow_ref` differs from caller `repository` and `sub`.
 func SynthesizeToken(p TokenParams) domain.ClaimBag {
 	fullRepo := p.Owner + "/" + p.Repo
 	ref := p.Ref
@@ -133,7 +115,11 @@ func SynthesizeToken(p TokenParams) domain.ClaimBag {
 	if runnerEnv == "" {
 		runnerEnv = "github-hosted"
 	}
-	jobWorkflowRef := fmt.Sprintf("%s/%s@%s", fullRepo, wfPath, wfRef)
+
+	jobWorkflowRef := p.JobWorkflowRef
+	if jobWorkflowRef == "" {
+		jobWorkflowRef = fmt.Sprintf("%s/%s@%s", fullRepo, wfPath, wfRef)
+	}
 
 	ownerIDStr := strconv.FormatInt(p.OwnerID, 10)
 	repoIDStr := strconv.FormatInt(p.RepoID, 10)
@@ -172,8 +158,7 @@ func SynthesizeToken(p TokenParams) domain.ClaimBag {
 		"runner_environment":    runnerEnv,
 		"actor":                 "paperlock-probe",
 	}
-	// Crucial GitHub OIDC behavior: `environment` is omitted entirely when a
-	// workflow job does not target an environment.
+	// GitHub Actions omits `environment` altogether when a job targets no environment.
 	if p.Environment != "" {
 		claims["environment"] = p.Environment
 	}
@@ -190,17 +175,7 @@ func SynthesizeToken(p TokenParams) domain.ClaimBag {
 		claims["custom_properties"] = cpMap
 	}
 
-	immutable := false
-	switch p.Mode {
-	case SubjectModeForceImmutable:
-		immutable = true
-	case SubjectModeForceLegacy:
-		immutable = false
-	default:
-		immutable = UsesImmutableSubject(p.RepoGov, p.OrgGov)
-	}
-
-	sub := buildSubject(p, claims, immutable)
+	sub := buildSubject(p, claims)
 	auds := p.Audiences
 	if len(auds) == 0 {
 		auds = []string{"sts.amazonaws.com"}
@@ -208,35 +183,37 @@ func SynthesizeToken(p TokenParams) domain.ClaimBag {
 	return domain.NewClaimBag(domain.GitHubActionsIssuer, sub, auds, claims)
 }
 
-func buildSubject(p TokenParams, claims map[string]any, immutable bool) string {
+func buildSubject(p TokenParams, claims map[string]any) string {
 	repoSegment := fmt.Sprintf("repo:%s/%s", p.Owner, p.Repo)
-	if immutable && p.OwnerID > 0 && p.RepoID > 0 {
+	if p.Mode == SubjectModeForceImmutable && p.OwnerID > 0 && p.RepoID > 0 {
 		repoSegment = fmt.Sprintf("repo:%s@%d/%s@%d", p.Owner, p.OwnerID, p.Repo, p.RepoID)
 	}
 
 	contextSegment := buildContextSegment(p)
 
-	tmplEv := ResolveSubjectTemplate(p.RepoGov, p.OrgGov)
-	if tmplEv.IsVerified() && !tmplEv.Value.UseDefault && len(tmplEv.Value.IncludeClaimKeys) > 0 {
-		parts := make([]string, 0, len(tmplEv.Value.IncludeClaimKeys))
-		for _, key := range tmplEv.Value.IncludeClaimKeys {
-			switch key {
-			case "repo":
-				parts = append(parts, repoSegment)
-			case "context":
-				parts = append(parts, contextSegment)
-			default:
-				if raw, ok := claims[key]; ok && raw != nil {
-					parts = append(parts, fmt.Sprintf("%s:%v", key, raw))
-				} else if p.CustomProperties != nil {
-					if cpVal, ok := p.CustomProperties[key]; ok {
-						parts = append(parts, fmt.Sprintf("%s:%s", key, cpVal))
+	if p.Mode != SubjectModeForceDefault {
+		tmplEv := ResolveSubjectTemplate(p.RepoGov, p.OrgGov)
+		if tmplEv.IsVerified() && !tmplEv.Value.UseDefault && len(tmplEv.Value.IncludeClaimKeys) > 0 {
+			parts := make([]string, 0, len(tmplEv.Value.IncludeClaimKeys))
+			for _, key := range tmplEv.Value.IncludeClaimKeys {
+				switch key {
+				case "repo":
+					parts = append(parts, repoSegment)
+				case "context":
+					parts = append(parts, contextSegment)
+				default:
+					if raw, ok := claims[key]; ok && raw != nil {
+						parts = append(parts, fmt.Sprintf("%s:%v", key, raw))
+					} else if p.CustomProperties != nil {
+						if cpVal, ok := p.CustomProperties[key]; ok {
+							parts = append(parts, fmt.Sprintf("%s:%s", key, cpVal))
+						}
 					}
 				}
 			}
-		}
-		if len(parts) > 0 {
-			return strings.Join(parts, ":")
+			if len(parts) > 0 {
+				return strings.Join(parts, ":")
+			}
 		}
 	}
 

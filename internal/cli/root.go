@@ -11,7 +11,6 @@ import (
 	"github.com/alephnull-sh/paperlock/internal/domain"
 	"github.com/alephnull-sh/paperlock/internal/output"
 	githubprovider "github.com/alephnull-sh/paperlock/internal/providers/github"
-	"github.com/alephnull-sh/paperlock/internal/redact"
 	"github.com/alephnull-sh/paperlock/internal/resolver"
 	"github.com/alephnull-sh/paperlock/internal/secureio"
 	"github.com/spf13/cobra"
@@ -47,8 +46,6 @@ func NewRootCmd(stdout, stderr io.Writer) *cobra.Command {
 		newCheckCmd(stdout),
 		newCollectCmd(stdout, stderr),
 		newScanCmd(stdout),
-		newInspectCmd(stdout),
-		newDiffCmd(stdout),
 	)
 	return root
 }
@@ -72,12 +69,10 @@ type scanFlags struct {
 	githubAPIURL     string
 	expectedOrgs     []string
 	failOnBroadTrust bool
-	redactEnabled    bool
-	redactKeyFile    string
+	verbose          bool
 	format           string
 	jsonOut          string
 	sarifOut         string
-	htmlOut          string
 	summaryOut       string
 }
 
@@ -99,13 +94,11 @@ func newScanCmd(stdout io.Writer) *cobra.Command {
 	cmd.Flags().StringVar(&f.githubAPIURL, "github-api-url", "", "GitHub REST API base URL (defaults to https://api.github.com)")
 	cmd.Flags().StringSliceVar(&f.expectedOrgs, "expected-org", nil, "Trusted GitHub organization login(s); external orgs trigger foreign-trust")
 	cmd.Flags().BoolVar(&f.failOnBroadTrust, "fail-on-broad-trust", false, "Fail CI gate (exit 1) on intentionally wide branch/repo wildcards")
-	cmd.Flags().BoolVar(&f.redactEnabled, "redact", false, "Pseudonymize account IDs, role ARNs, app/project IDs, and org/repo names via HMAC-SHA256")
-	cmd.Flags().StringVar(&f.redactKeyFile, "redact-key-file", "", "Optional 0600 key file for deterministic --redact output across runs")
+	cmd.Flags().BoolVarP(&f.verbose, "verbose", "v", false, "Include verified identities and full witness claims in terminal output")
 	cmd.Flags().StringVar(&f.format, "format", "terminal", "Stdout output format: terminal, json, sarif, or markdown")
 	cmd.Flags().StringVar(&f.jsonOut, "json-out", "", "Optional file path to write paperlock.report.v1 JSON (0600 permissions)")
 	cmd.Flags().StringVar(&f.sarifOut, "sarif-out", "", "Optional file path to write SARIF 2.1.0 report (0600 permissions)")
-	cmd.Flags().StringVar(&f.htmlOut, "html-out", "", "Optional file path to write self-contained static HTML report (0600 permissions)")
-	cmd.Flags().StringVar(&f.summaryOut, "summary-out", "", "Optional file path to write GitHub Step Summary Markdown")
+	cmd.Flags().StringVar(&f.summaryOut, "summary-out", "", "Optional file path to append GitHub Step Summary Markdown")
 	return cmd
 }
 
@@ -127,7 +120,7 @@ func runScan(cmd *cobra.Command, stdout io.Writer, f scanFlags) error {
 		sources++
 	}
 	if sources == 0 {
-		return errors.New("specify a cloud input: --candidate <path>, --cloud-bundle <file>, or live flags (--aws, --azure, --azure-subscription, --gcp-project)")
+		return errors.New("specify a cloud input: --candidate <path>, --cloud-bundle <file>, or live flags (--aws, --azure, --azure-app-id, --azure-subscription, --gcp-project)")
 	}
 	if sources > 1 {
 		return errors.New("choose a single cloud input mode: --candidate, --cloud-bundle, or live cloud flags")
@@ -192,14 +185,6 @@ func runScan(cmd *cobra.Command, stdout io.Writer, f scanFlags) error {
 		return err
 	}
 
-	if f.redactEnabled || f.redactKeyFile != "" {
-		red, err := redact.LoadOrCreateKey(f.redactKeyFile)
-		if err != nil {
-			return err
-		}
-		rep = red.RedactReport(rep)
-	}
-
 	if f.jsonOut != "" {
 		encoded, err := json.MarshalIndent(rep, "", "  ")
 		if err != nil {
@@ -221,19 +206,9 @@ func runScan(cmd *cobra.Command, stdout io.Writer, f scanFlags) error {
 		}
 	}
 
-	if f.htmlOut != "" {
-		htmlBytes, err := output.MarshalHTML(rep)
-		if err != nil {
-			return err
-		}
-		if err := secureio.WriteFileAtomic(f.htmlOut, htmlBytes); err != nil {
-			return err
-		}
-	}
-
 	if f.summaryOut != "" {
 		mdBytes := output.RenderMarkdownSummary(rep)
-		if err := secureio.WriteFileAtomic(f.summaryOut, mdBytes); err != nil {
+		if err := secureio.AppendFile(f.summaryOut, mdBytes); err != nil {
 			return err
 		}
 	}
@@ -258,7 +233,7 @@ func runScan(cmd *cobra.Command, stdout io.Writer, f scanFlags) error {
 			return err
 		}
 	default:
-		if err := output.RenderTerminal(stdout, rep); err != nil {
+		if err := output.RenderTerminalWithOptions(stdout, rep, f.verbose); err != nil {
 			return err
 		}
 	}

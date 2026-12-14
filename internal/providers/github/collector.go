@@ -20,6 +20,7 @@ import (
 const (
 	DefaultBaseURL     = "https://api.github.com"
 	defaultConcurrency = 6
+	maxOwnerRepoPages  = 100 // 10,000 repositories
 )
 
 // Config configures the read-only GitHub REST API collector.
@@ -121,7 +122,7 @@ func (c *Collector) Check(ctx context.Context, sampleOrg, sampleRepo string) dom
 		res.Surfaces = append(res.Surfaces, domain.SurfaceCheck{
 			Surface: "authentication",
 			Status:  domain.CheckDegraded,
-			Detail:  fmt.Sprintf("anonymous (rate limit %d/%d); private repos and classic branch protection will be unverified", rl.Resources.Core.Remaining, rl.Resources.Core.Limit),
+			Detail:  fmt.Sprintf("anonymous (rate limit %d/%d); private repos, ruleset bypasses, and classic branch protection will be unverified", rl.Resources.Core.Remaining, rl.Resources.Core.Limit),
 		})
 	} else {
 		var user struct {
@@ -179,7 +180,8 @@ func (c *Collector) Check(ctx context.Context, sampleOrg, sampleRepo string) dom
 			if br == "" {
 				br = "main"
 			}
-			protEv := c.probeBranchProtection(ctx, sampleRepo, br, nil)
+			rsInfo := c.inspectRepoRulesets(ctx, sampleRepo, br)
+			protEv := c.probeBranchProtection(ctx, sampleRepo, br, rsInfo)
 			if protEv.IsVerified() {
 				res.Surfaces = append(res.Surfaces, domain.SurfaceCheck{
 					Surface: "branch_governance (" + sampleRepo + ")",
@@ -233,6 +235,43 @@ func (c *Collector) Collect(ctx context.Context, plan resolver.GitHubTargetPlan,
 		}
 	}
 
+	// Resolve numeric `repository_id`-only selectors (`GET /repositories/{id}`)
+	// so policies pinned exclusively by immutable repository_id work in live scans.
+	for _, repoID := range plan.RepoIDs {
+		var byID struct {
+			ID       int64  `json:"id"`
+			FullName string `json:"full_name"`
+			Owner    struct {
+				Login string `json:"login"`
+			} `json:"owner"`
+		}
+		_, idErr := c.getJSON(ctx, fmt.Sprintf("%s/repositories/%d", c.baseURL, repoID), &byID)
+		if idErr != nil {
+			idKey := fmt.Sprintf("repo_id:%d", repoID)
+			snap.Repos[idKey] = domain.Unverified[domain.RepoGovernance](
+				fmt.Sprintf("unable to resolve GitHub repository_id %d: %v", repoID, idErr))
+			continue
+		}
+		if byID.FullName != "" {
+			repoKey := plan.AddRepo(byID.FullName)
+			for _, envName := range plan.RepoIDEnvironments[repoID] {
+				if !slices.Contains(plan.RepoEnvironments[repoKey], envName) {
+					plan.RepoEnvironments[repoKey] = append(plan.RepoEnvironments[repoKey], envName)
+				}
+			}
+			for _, brName := range plan.RepoIDBranches[repoID] {
+				if !slices.Contains(plan.RepoBranches[repoKey], brName) {
+					plan.RepoBranches[repoKey] = append(plan.RepoBranches[repoKey], brName)
+				}
+			}
+			for _, tgName := range plan.RepoIDTags[repoID] {
+				if !slices.Contains(plan.RepoTags[repoKey], tgName) {
+					plan.RepoTags[repoKey] = append(plan.RepoTags[repoKey], tgName)
+				}
+			}
+		}
+	}
+
 	ownerMeta := make(map[string]ownerVisibility)
 	for _, owner := range plan.Orgs {
 		key := strings.ToLower(owner)
@@ -242,10 +281,11 @@ func (c *Collector) Collect(ctx context.Context, plan resolver.GitHubTargetPlan,
 
 		if enumerateOrgRepos && !vis.missing {
 			repos, err := c.listOwnerRepos(ctx, owner, vis.isOrg)
-			if err == nil {
-				for _, r := range repos {
-					plan.AddRepo(r)
-				}
+			if err != nil {
+				return snap, err
+			}
+			for _, r := range repos {
+				plan.AddRepo(r)
 			}
 		}
 	}
@@ -341,7 +381,7 @@ func (c *Collector) collectOwner(ctx context.Context, owner, authedLogin string)
 		}
 	}
 
-	// April 2026 GA: Organization Repository Custom Properties schema
+	// Organization Repository Custom Properties schema
 	var rawProps []struct {
 		PropertyName     string `json:"property_name"`
 		ValueType        string `json:"value_type"`
@@ -372,7 +412,7 @@ func (c *Collector) collectOwner(ctx context.Context, owner, authedLogin string)
 
 func (c *Collector) listOwnerRepos(ctx context.Context, owner string, isOrg bool) ([]string, error) {
 	var all []string
-	for page := 1; page <= 20; page++ {
+	for page := 1; page <= maxOwnerRepoPages; page++ {
 		var endpoint string
 		if isOrg {
 			endpoint = fmt.Sprintf("%s/orgs/%s/repos?type=all&per_page=100&page=%d", c.baseURL, url.PathEscape(owner), page)
@@ -383,7 +423,7 @@ func (c *Collector) listOwnerRepos(ctx context.Context, owner string, isOrg bool
 			FullName string `json:"full_name"`
 		}
 		if _, err := c.getJSON(ctx, endpoint, &items); err != nil {
-			return all, err
+			return all, fmt.Errorf("list repositories for %s (page %d): %w", owner, page, err)
 		}
 		for _, it := range items {
 			if it.FullName != "" {
@@ -391,10 +431,10 @@ func (c *Collector) listOwnerRepos(ctx context.Context, owner string, isOrg bool
 			}
 		}
 		if len(items) < 100 {
-			break
+			return all, nil
 		}
 	}
-	return all, nil
+	return all, fmt.Errorf("organization %s exceeds %d repositories pagination safety limit; target specific repositories via --from-cloud-bundle or --repo", owner, maxOwnerRepoPages*100)
 }
 
 func (c *Collector) collectRepo(
@@ -496,7 +536,7 @@ func (c *Collector) collectRepo(
 		}
 	}
 
-	// 3. Environments (discover existing + explicitly probe referenced environments)
+	// 3. Environments (paginated discovery + explicit probe of referenced environments)
 	branchesToProbe := []string{defBranch}
 	for _, b := range plan.RepoBranches[repoKey] {
 		if !slices.Contains(branchesToProbe, b) {
@@ -504,15 +544,18 @@ func (c *Collector) collectRepo(
 		}
 	}
 
-	c.collectEnvironments(ctx, fullName, plan.RepoEnvironments[repoKey], &rg, &branchesToProbe)
+	needsAllProtectedBranches := c.collectEnvironments(ctx, fullName, plan.RepoEnvironments[repoKey], &rg, &branchesToProbe)
+	if needsAllProtectedBranches {
+		c.collectProtectedBranchNames(ctx, fullName, &rg, &branchesToProbe)
+	}
 
 	// 4. Rulesets & Branch/Tag protections
-	rsBypass, branchPats, tagPats := c.inspectRepoRulesets(ctx, fullName, defBranch)
-	rg.BranchPatterns = branchPats
-	rg.TagPatterns = tagPats
+	rsInfo := c.inspectRepoRulesets(ctx, fullName, defBranch)
+	rg.BranchPatterns = rsInfo.branchPatterns
+	rg.TagPatterns = rsInfo.tagPatterns
 
 	for _, br := range branchesToProbe {
-		rg.Branches[br] = c.probeBranchProtection(ctx, fullName, br, rsBypass)
+		rg.Branches[br] = c.probeBranchProtection(ctx, fullName, br, rsInfo)
 	}
 
 	// 5. Targeted Workflow YAML inspection (public repos or pinned job_workflow_ref)
@@ -527,7 +570,6 @@ func (c *Collector) collectRepo(
 
 type rawGHGenEnv struct {
 	Name            string `json:"name"`
-	CanAdminsBypass *bool  `json:"can_admins_bypass"`
 	ProtectionRules []struct {
 		Type              string `json:"type"`
 		PreventSelfReview bool   `json:"prevent_self_review"`
@@ -545,19 +587,30 @@ func (c *Collector) collectEnvironments(
 	wantedEnvs []string,
 	rg *domain.RepoGovernance,
 	branchesToProbe *[]string,
-) {
-	var envListResp struct {
-		Environments []rawGHGenEnv `json:"environments"`
-	}
-	listOK := false
+) bool {
+	listOK := true
 	seen := make(map[string]bool)
+	needsAllProtectedBranches := false
 
-	if _, err := c.getJSON(ctx, fmt.Sprintf("%s/repos/%s/environments?per_page=100", c.baseURL, fullName), &envListResp); err == nil {
-		listOK = true
+	for page := 1; page <= 20; page++ {
+		var envListResp struct {
+			Environments []rawGHGenEnv `json:"environments"`
+		}
+		u := fmt.Sprintf("%s/repos/%s/environments?per_page=100&page=%d", c.baseURL, fullName, page)
+		if _, err := c.getJSON(ctx, u, &envListResp); err != nil {
+			listOK = false
+			break
+		}
 		for _, raw := range envListResp.Environments {
-			cfg := c.parseEnvConfig(ctx, fullName, raw, branchesToProbe)
-			rg.Environments[raw.Name] = domain.Verified(cfg)
+			ev, usesProtected := c.parseEnvConfig(ctx, fullName, raw, branchesToProbe)
+			if usesProtected {
+				needsAllProtectedBranches = true
+			}
+			rg.Environments[raw.Name] = ev
 			seen[raw.Name] = true
+		}
+		if len(envListResp.Environments) < 100 {
+			break
 		}
 	}
 
@@ -568,8 +621,11 @@ func (c *Collector) collectEnvironments(
 		var single rawGHGenEnv
 		_, err := c.getJSON(ctx, fmt.Sprintf("%s/repos/%s/environments/%s", c.baseURL, fullName, url.PathEscape(envName)), &single)
 		if err == nil {
-			cfg := c.parseEnvConfig(ctx, fullName, single, branchesToProbe)
-			rg.Environments[envName] = domain.Verified(cfg)
+			ev, usesProtected := c.parseEnvConfig(ctx, fullName, single, branchesToProbe)
+			if usesProtected {
+				needsAllProtectedBranches = true
+			}
+			rg.Environments[envName] = ev
 			continue
 		}
 		var apiErr *httpx.APIError
@@ -583,6 +639,7 @@ func (c *Collector) collectEnvironments(
 		}
 		rg.Environments[envName] = domain.Unverified[domain.EnvironmentConfig](err.Error())
 	}
+	return needsAllProtectedBranches
 }
 
 func (c *Collector) parseEnvConfig(
@@ -590,10 +647,9 @@ func (c *Collector) parseEnvConfig(
 	fullName string,
 	raw rawGHGenEnv,
 	branchesToProbe *[]string,
-) domain.EnvironmentConfig {
+) (domain.Evidence[domain.EnvironmentConfig], bool) {
 	cfg := domain.EnvironmentConfig{
 		Name:             raw.Name,
-		CanAdminsBypass:  raw.CanAdminsBypass == nil || *raw.CanAdminsBypass,
 		BranchPolicyMode: domain.EnvBranchPolicyAllBranches,
 	}
 	for _, pr := range raw.ProtectionRules {
@@ -602,21 +658,27 @@ func (c *Collector) parseEnvConfig(
 			cfg.PreventSelfReview = cfg.PreventSelfReview || pr.PreventSelfReview
 		}
 	}
+	usesProtectedBranches := false
 	if raw.DeploymentBranchPolicy != nil {
 		switch {
 		case raw.DeploymentBranchPolicy.ProtectedBranches:
 			cfg.BranchPolicyMode = domain.EnvBranchPolicyProtectedBranches
+			usesProtectedBranches = true
 		case raw.DeploymentBranchPolicy.CustomBranchPolicies:
 			cfg.BranchPolicyMode = domain.EnvBranchPolicyCustomPatterns
-			var bpResp struct {
-				BranchPolicies []struct {
-					Name string `json:"name"`
-					Type string `json:"type"` // "branch" or "tag"
-				} `json:"branch_policies"`
-			}
-			bpURL := fmt.Sprintf("%s/repos/%s/environments/%s/deployment-branch-policies?per_page=100",
-				c.baseURL, fullName, url.PathEscape(raw.Name))
-			if _, err := c.getJSON(ctx, bpURL, &bpResp); err == nil {
+			for page := 1; page <= 10; page++ {
+				var bpResp struct {
+					BranchPolicies []struct {
+						Name string `json:"name"`
+						Type string `json:"type"` // "branch" or "tag"
+					} `json:"branch_policies"`
+				}
+				bpURL := fmt.Sprintf("%s/repos/%s/environments/%s/deployment-branch-policies?per_page=100&page=%d",
+					c.baseURL, fullName, url.PathEscape(raw.Name), page)
+				if _, err := c.getJSON(ctx, bpURL, &bpResp); err != nil {
+					return domain.Unverified[domain.EnvironmentConfig](
+						fmt.Sprintf("unable to read deployment-branch-policies on environment %q (%s): %v", raw.Name, fullName, err)), false
+				}
 				for _, bp := range bpResp.BranchPolicies {
 					refType := bp.Type
 					if refType == "" {
@@ -626,12 +688,47 @@ func (c *Collector) parseEnvConfig(
 						Pattern: bp.Name,
 						RefType: refType,
 					})
-					if refType == "branch" && !strings.ContainsAny(bp.Name, "*?") && !slices.Contains(*branchesToProbe, bp.Name) {
-						*branchesToProbe = append(*branchesToProbe, bp.Name)
+					if refType == "branch" {
+						probeName := bp.Name
+						if strings.ContainsAny(probeName, "*?") {
+							probeName = strings.NewReplacer("**", "sub/probe", "*", "probe", "?", "1").Replace(probeName)
+						}
+						if !slices.Contains(*branchesToProbe, probeName) {
+							*branchesToProbe = append(*branchesToProbe, probeName)
+						}
 					}
+				}
+				if len(bpResp.BranchPolicies) < 100 {
+					break
 				}
 			}
 		}
 	}
-	return cfg
+	return domain.Verified(cfg), usesProtectedBranches
+}
+
+func (c *Collector) collectProtectedBranchNames(
+	ctx context.Context,
+	fullName string,
+	rg *domain.RepoGovernance,
+	branchesToProbe *[]string,
+) {
+	for page := 1; page <= 20; page++ {
+		var batch []struct {
+			Name string `json:"name"`
+		}
+		u := fmt.Sprintf("%s/repos/%s/branches?protected=true&per_page=100&page=%d", c.baseURL, fullName, page)
+		if _, err := c.getJSON(ctx, u, &batch); err != nil {
+			rg.ProtectedBranchesUnverifiedReason = fmt.Sprintf("unable to enumerate protected branches on %s to verify environment protected_branches policy: %v", fullName, err)
+			return
+		}
+		for _, br := range batch {
+			if br.Name != "" && !slices.Contains(*branchesToProbe, br.Name) {
+				*branchesToProbe = append(*branchesToProbe, br.Name)
+			}
+		}
+		if len(batch) < 100 {
+			return
+		}
+	}
 }

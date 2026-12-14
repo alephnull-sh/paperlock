@@ -111,16 +111,16 @@ resource "azapi_resource" "fixture_uami_ffic" {
   })
 }
 
-# 3. Dummy Fixture Entra App (0 permissions): Legacy mutable subject drift on post-July-2026 repo
+# 3. Dummy Fixture Entra App (0 permissions): Subject template drift (@id subject on default-template repo)
 resource "azuread_application" "fixture_drift" {
-  display_name = "paperlock-lab-legacy-sub-drift"
+  display_name = "paperlock-lab-sub-template-drift"
 }
 
 resource "azuread_application_federated_identity_credential" "fixture_drift_main" {
   application_id = azuread_application.fixture_drift.id
-  display_name   = "legacy-main-subject"
+  display_name   = "mismatched-id-subject"
   issuer         = "https://token.actions.githubusercontent.com"
-  subject        = "repo:${var.github_repo}:ref:refs/heads/main"
+  subject        = "repo:${local.owner_login}@${var.github_owner_id}/${local.repo_name}@${var.github_repo_id}:ref:refs/heads/main"
   audiences      = ["api://AzureADTokenExchange"]
 }
 

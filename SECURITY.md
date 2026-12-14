@@ -1,19 +1,11 @@
 # Security Policy
 
-## Reporting a Vulnerability
+Report security issues privately via [GitHub Security Advisories](https://github.com/alephnull-sh/paperlock/security/advisories/new). Please do not open a public issue.
 
-Please report suspected security vulnerabilities privately through
-[GitHub Security Advisories](https://github.com/alephnull-sh/paperlock/security/advisories/new).
-Do not open a public issue for a security report.
+What counts as a security bug in `paperlock`:
 
-## Scope
-
-`paperlock` inspects AWS, Azure, GCP, and GitHub control-plane metadata to evaluate OIDC trust boundaries. Issues in scope include:
-
-- Any execution path where a `paperlock` provider adapter performs a mutating API call or mints workload credentials
-- Any false-negative bug in AWS IAM, Entra FFIC, GCP CEL, or GitHub governance evaluation that classifies an exposed trust rule as `verified` (`reviewed-gate`)
-- Collapsing missing API visibility (`401`/`403` or unsupported expressions) into `verified` instead of `unverified`
-- Resource exhaustion or unbounded evaluation cost when parsing untrusted Terraform plans, IAM policies, FFIC expressions, or CEL conditions
-- `--redact` output leaking account IDs, role ARNs, app IDs, project IDs, or repository/environment identifiers
-- Output artifacts or snapshot bundles created with permissions wider than `0600` on POSIX filesystems
-- Undisclosed outbound network connections or telemetry
+- Any collector path that makes a mutating API call or exchanges workload OIDC tokens (standard local SDK auth handshakes to obtain read-only bearer tokens are expected).
+- False negatives in the AWS IAM, Entra FFIC, GCP CEL, or GitHub evaluators that mark an exposed role `verified` (`exit 0`).
+- Treating missing permissions (`401`/`403`, omitted `bypass_actors`, Terraform `after_unknown` attributes, or unsupported policy syntax) as `verified` instead of `unverified` (`exit 2`).
+- Unbounded memory or CPU growth when parsing untrusted Terraform plans or policy expressions.
+- Output files or bundles written with permissions wider than `0600` on POSIX systems.

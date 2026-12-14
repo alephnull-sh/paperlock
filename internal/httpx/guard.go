@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	DefaultTimeout   = 30 * time.Second
-	MaxResponseBytes = 16 * 1024 * 1024
+	DefaultTimeout    = 30 * time.Second
+	MaxResponseBytes  = 16 * 1024 * 1024
+	maxRetryAfterWait = 65 * time.Second
 )
 
 // ErrWriteMethodBlocked is returned by ReadOnlyTransport if any code path ever
@@ -29,6 +30,8 @@ var allowedAWSReadActions = map[string]struct{}{
 	"GetOpenIDConnectProvider":   {},
 	"ListRoles":                  {},
 	"ListAttachedRolePolicies":   {},
+	"ListRolePolicies":           {},
+	"GetRolePolicy":              {},
 }
 
 // ReadOnlyTransport wraps an http.RoundTripper and aborts any request that is
@@ -64,11 +67,9 @@ func ValidateReadOnlyRequest(req *http.Request) error {
 	case http.MethodGet, http.MethodHead:
 		return nil
 	case http.MethodPost:
-		// 1. GCP IAM & Resource Manager read-only `:getIamPolicy` endpoint
 		if strings.HasSuffix(req.URL.Path, ":getIamPolicy") {
 			return nil
 		}
-		// 2. AWS Query protocol read-only IAM / STS actions (`Action=...` in x-www-form-urlencoded body)
 		if isAllowedAWSQueryPost(req) {
 			return nil
 		}
@@ -83,7 +84,11 @@ func isAllowedAWSQueryPost(req *http.Request) bool {
 		return false
 	}
 	bodyBytes, err := io.ReadAll(io.LimitReader(req.Body, 64*1024))
+	_ = req.Body.Close()
 	req.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+	req.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(bodyBytes)), nil
+	}
 	if err != nil {
 		return false
 	}
@@ -118,17 +123,22 @@ func NewReadOnlyClient(timeout time.Duration, base http.RoundTripper, userAgent 
 
 // APIError captures non-2xx HTTP responses with structured status helpers.
 type APIError struct {
-	StatusCode int
-	URL        string
-	Message    string
-	Headers    http.Header
+	StatusCode  int
+	URL         string
+	Message     string
+	Headers     http.Header
+	RateLimited bool
 }
 
 func (e *APIError) Error() string {
-	if e.Message != "" {
-		return fmt.Sprintf("HTTP %d (%s): %s", e.StatusCode, e.URL, e.Message)
+	prefix := fmt.Sprintf("HTTP %d (%s)", e.StatusCode, e.URL)
+	if e.RateLimited {
+		prefix = fmt.Sprintf("HTTP %d rate-limited (%s)", e.StatusCode, e.URL)
 	}
-	return fmt.Sprintf("HTTP %d (%s)", e.StatusCode, e.URL)
+	if e.Message != "" {
+		return fmt.Sprintf("%s: %s", prefix, e.Message)
+	}
+	return prefix
 }
 
 func (e *APIError) IsPermissionDenied() bool {
@@ -140,7 +150,7 @@ func (e *APIError) IsNotFound() bool {
 }
 
 // DoJSON executes a read-only HTTP request with bounded retries on 429/502/503/504
-// and decodes a 2xx JSON response into dst (if non-nil). Returns (*http.Response, error).
+// and GitHub rate-limit 403s, decoding a 2xx JSON response into dst (if non-nil).
 func DoJSON(
 	ctx context.Context,
 	client *http.Client,
@@ -198,38 +208,84 @@ func DoJSON(
 			return resp.Header, nil
 		}
 
-		if shouldRetryStatus(resp.StatusCode, resp.Header) && attempt+1 < maxAttempts {
+		retryable, isRateLimit := classifyRetryableStatus(resp.StatusCode, resp.Header)
+		if retryable && attempt+1 < maxAttempts {
 			sleepWithContext(ctx, backoffDuration(attempt, resp.Header))
 			continue
 		}
 
 		return resp.Header, &APIError{
-			StatusCode: resp.StatusCode,
-			URL:        rawURL,
-			Message:    extractErrorMessage(respBody),
-			Headers:    resp.Header,
+			StatusCode:  resp.StatusCode,
+			URL:         rawURL,
+			Message:     extractErrorMessage(respBody),
+			Headers:     resp.Header,
+			RateLimited: isRateLimit,
 		}
 	}
 
 	return nil, lastErr
 }
 
-func shouldRetryStatus(code int, h http.Header) bool {
-	if code == http.StatusTooManyRequests || code == http.StatusBadGateway || code == http.StatusServiceUnavailable || code == http.StatusGatewayTimeout {
-		return true
+func classifyRetryableStatus(code int, h http.Header) (retryable bool, rateLimited bool) {
+	if code == http.StatusTooManyRequests {
+		return true, true
 	}
-	// GitHub secondary rate limit sometimes returns 403 with Retry-After header
-	if code == http.StatusForbidden && h != nil && h.Get("Retry-After") != "" {
-		return true
+	if code == http.StatusBadGateway || code == http.StatusServiceUnavailable || code == http.StatusGatewayTimeout {
+		return true, false
 	}
-	return false
+	if code == http.StatusForbidden && h != nil {
+		if strings.TrimSpace(h.Get("Retry-After")) != "" {
+			return true, true
+		}
+		if strings.TrimSpace(h.Get("X-RateLimit-Remaining")) == "0" {
+			if wait, ok := rateLimitResetWait(h); ok && wait <= maxRetryAfterWait {
+				return true, true
+			}
+			return false, true
+		}
+	}
+	return false, false
+}
+
+func rateLimitResetWait(h http.Header) (time.Duration, bool) {
+	raw := strings.TrimSpace(h.Get("X-RateLimit-Reset"))
+	if raw == "" {
+		return 0, false
+	}
+	epoch, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	wait := time.Until(time.Unix(epoch, 0))
+	if wait <= 0 {
+		return 500 * time.Millisecond, true
+	}
+	return wait, true
 }
 
 func backoffDuration(attempt int, h http.Header) time.Duration {
 	if h != nil {
 		if ra := strings.TrimSpace(h.Get("Retry-After")); ra != "" {
-			if secs, err := strconv.Atoi(ra); err == nil && secs > 0 && secs <= 15 {
-				return time.Duration(secs) * time.Second
+			if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
+				d := time.Duration(secs) * time.Second
+				if d > maxRetryAfterWait {
+					return maxRetryAfterWait
+				}
+				return d
+			}
+			if t, err := http.ParseTime(ra); err == nil {
+				d := time.Until(t)
+				if d > 0 {
+					if d > maxRetryAfterWait {
+						return maxRetryAfterWait
+					}
+					return d
+				}
+			}
+		}
+		if strings.TrimSpace(h.Get("X-RateLimit-Remaining")) == "0" {
+			if wait, ok := rateLimitResetWait(h); ok && wait <= maxRetryAfterWait {
+				return wait
 			}
 		}
 	}

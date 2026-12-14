@@ -22,8 +22,8 @@ import (
 type Config struct {
 	Profile      string
 	Region       string
-	BaseEndpoint string // Optional custom endpoint for testing / local mocks
-	StaticCreds  bool   // Use dummy static creds with BaseEndpoint in tests
+	BaseEndpoint string
+	StaticCreds  bool
 	HTTPClient   *http.Client
 	UserAgent    string
 }
@@ -52,7 +52,7 @@ func (g *guardedAWSHTTPClient) Do(req *http.Request) (*http.Response, error) {
 func NewCollector(ctx context.Context, cfg Config) (*Collector, error) {
 	region := strings.TrimSpace(cfg.Region)
 	if region == "" {
-		region = "us-east-1" // IAM is global; us-east-1 is standard default
+		region = "us-east-1"
 	}
 
 	var loadOpts []func(*awsconfig.LoadOptions) error
@@ -195,19 +195,12 @@ func (c *Collector) Collect(ctx context.Context) ([]domain.CloudIdentity, error)
 			if err != nil {
 				continue
 			}
-			if !strings.Contains(strings.ToLower(decoded), "assumerolewithwebidentity") &&
-				!strings.Contains(strings.ToLower(decoded), "sts:*") {
-				continue
-			}
 
 			trust := &domain.AWSRoleTrust{
 				RoleARN:                  aws.ToString(role.Arn),
 				AssumeRolePolicyDocument: json.RawMessage(decoded),
 			}
-			for _, meta := range providers {
-				trust.ProviderClientIDs = append(trust.ProviderClientIDs, meta.clientIDs...)
-				trust.ProviderThumbprints = append(trust.ProviderThumbprints, meta.thumbprints...)
-			}
+			attachMatchedProviderMeta(trust, decoded, providers)
 
 			rules, err := awspolicy.Compile(trust)
 			if err != nil || len(rules) == 0 {
@@ -235,6 +228,24 @@ func (c *Collector) Collect(ctx context.Context) ([]domain.CloudIdentity, error)
 		}
 	}
 	return out, nil
+}
+
+func attachMatchedProviderMeta(trust *domain.AWSRoleTrust, decodedDoc string, providers map[string]oidcProviderMeta) {
+	lowerDoc := strings.ToLower(decodedDoc)
+	matchedSpecific := false
+	for arn, meta := range providers {
+		if strings.Contains(lowerDoc, strings.ToLower(arn)) {
+			matchedSpecific = true
+			trust.ProviderClientIDs = append(trust.ProviderClientIDs, meta.clientIDs...)
+			trust.ProviderThumbprints = append(trust.ProviderThumbprints, meta.thumbprints...)
+		}
+	}
+	if !matchedSpecific {
+		for _, meta := range providers {
+			trust.ProviderClientIDs = append(trust.ProviderClientIDs, meta.clientIDs...)
+			trust.ProviderThumbprints = append(trust.ProviderThumbprints, meta.thumbprints...)
+		}
+	}
 }
 
 func (c *Collector) fetchGitHubOIDCProviders(ctx context.Context) map[string]oidcProviderMeta {
@@ -266,47 +277,170 @@ func (c *Collector) inspectRolePrivilege(ctx context.Context, roleName string) (
 	if roleName == "" {
 		return nil, domain.PrivilegeUnknown
 	}
-	resp, err := c.iamClient.ListAttachedRolePolicies(ctx, &iam.ListAttachedRolePoliciesInput{
+
+	var arns []string
+	tier := domain.PrivilegeUnknown
+
+	if resp, err := c.iamClient.ListAttachedRolePolicies(ctx, &iam.ListAttachedRolePoliciesInput{
 		RoleName: aws.String(roleName),
-	})
-	if err != nil {
-		// Optional enrichment: lack of iam:ListAttachedRolePolicies never fails discovery.
-		return nil, domain.PrivilegeUnknown
+	}); err == nil && len(resp.AttachedPolicies) > 0 {
+		tier = domain.PrivilegeReadOnly
+		for _, p := range resp.AttachedPolicies {
+			pArn := aws.ToString(p.PolicyArn)
+			pName := strings.ToLower(aws.ToString(p.PolicyName))
+			arns = append(arns, pArn)
+			tier = maxPrivilege(tier, classifyPolicyName(pName))
+		}
 	}
-	if len(resp.AttachedPolicies) == 0 {
-		return nil, domain.PrivilegeUnknown
-	}
 
-	arns := make([]string, 0, len(resp.AttachedPolicies))
-	tier := domain.PrivilegeReadOnly
-	hasAny := false
-
-	for _, p := range resp.AttachedPolicies {
-		pArn := aws.ToString(p.PolicyArn)
-		pName := strings.ToLower(aws.ToString(p.PolicyName))
-		arns = append(arns, pArn)
-		hasAny = true
-
-		switch {
-		case pName == "administratoraccess" || strings.Contains(pName, "iamfullaccess"):
-			tier = domain.PrivilegeAdmin
-		case strings.Contains(pName, "poweruser") || strings.Contains(pName, "fullaccess") ||
-			strings.Contains(pName, "admin") || strings.Contains(pName, "write") || strings.Contains(pName, "deploy"):
-			if tier != domain.PrivilegeAdmin {
-				tier = domain.PrivilegeMutating
+	// Optional inline policy inspection (gracefully skipped if auditor lacks ListRolePolicies / GetRolePolicy).
+	if inlineOut, err := c.iamClient.ListRolePolicies(ctx, &iam.ListRolePoliciesInput{
+		RoleName: aws.String(roleName),
+	}); err == nil && len(inlineOut.PolicyNames) > 0 {
+		for _, pName := range inlineOut.PolicyNames {
+			polOut, gErr := c.iamClient.GetRolePolicy(ctx, &iam.GetRolePolicyInput{
+				RoleName:   aws.String(roleName),
+				PolicyName: aws.String(pName),
+			})
+			if gErr != nil {
+				if tier == domain.PrivilegeReadOnly {
+					tier = domain.PrivilegeUnknown
+				}
+				continue
 			}
-		case strings.Contains(pName, "readonly") || strings.Contains(pName, "viewonly") || strings.Contains(pName, "securityaudit"):
-			// stays ReadOnly unless another policy escalates
-		default:
-			if tier == domain.PrivilegeReadOnly {
-				tier = domain.PrivilegeUnknown
+			docStr, dErr := decodeAssumeRoleDoc(aws.ToString(polOut.PolicyDocument))
+			if dErr != nil {
+				continue
+			}
+			inlineTier := ClassifyInlinePolicyJSON(docStr)
+			if tier == domain.PrivilegeUnknown {
+				tier = inlineTier
+			} else {
+				tier = maxPrivilege(tier, inlineTier)
 			}
 		}
 	}
-	if !hasAny {
-		return nil, domain.PrivilegeUnknown
-	}
+
 	return arns, tier
+}
+
+func classifyPolicyName(pName string) domain.PrivilegeTier {
+	switch {
+	case pName == "administratoraccess" || strings.Contains(pName, "iamfullaccess"):
+		return domain.PrivilegeAdmin
+	case strings.Contains(pName, "poweruser") || strings.Contains(pName, "fullaccess") ||
+		strings.Contains(pName, "admin") || strings.Contains(pName, "write") || strings.Contains(pName, "deploy"):
+		return domain.PrivilegeMutating
+	case strings.Contains(pName, "readonly") || strings.Contains(pName, "viewonly") || strings.Contains(pName, "securityaudit"):
+		return domain.PrivilegeReadOnly
+	default:
+		return domain.PrivilegeUnknown
+	}
+}
+
+// ClassifyInlinePolicyJSON heuristically classifies an inline AWS IAM policy JSON
+// document into admin, mutating, readonly, or unknown privilege tiers.
+func ClassifyInlinePolicyJSON(rawJSON string) domain.PrivilegeTier {
+	var doc struct {
+		Statement json.RawMessage `json:"Statement"`
+	}
+	if err := json.Unmarshal([]byte(rawJSON), &doc); err != nil || len(doc.Statement) == 0 {
+		return domain.PrivilegeUnknown
+	}
+	var stmts []struct {
+		Effect string `json:"Effect"`
+		Action any    `json:"Action"`
+	}
+	if doc.Statement[0] == '[' {
+		if err := json.Unmarshal(doc.Statement, &stmts); err != nil {
+			return domain.PrivilegeUnknown
+		}
+	} else {
+		var single struct {
+			Effect string `json:"Effect"`
+			Action any    `json:"Action"`
+		}
+		if err := json.Unmarshal(doc.Statement, &single); err != nil {
+			return domain.PrivilegeUnknown
+		}
+		stmts = append(stmts, single)
+	}
+
+	tier := domain.PrivilegeReadOnly
+	sawAllow := false
+	for _, st := range stmts {
+		if !strings.EqualFold(strings.TrimSpace(st.Effect), "allow") {
+			continue
+		}
+		actions := flattenActionStrings(st.Action)
+		for _, act := range actions {
+			sawAllow = true
+			lower := strings.ToLower(strings.TrimSpace(act))
+			switch {
+			case lower == "*" || lower == "*:*" || lower == "iam:*":
+				return domain.PrivilegeAdmin
+			case isReadOnlyAction(lower):
+				// stays ReadOnly unless another action escalates
+			default:
+				tier = maxPrivilege(tier, domain.PrivilegeMutating)
+			}
+		}
+	}
+	if !sawAllow {
+		return domain.PrivilegeUnknown
+	}
+	return tier
+}
+
+func flattenActionStrings(raw any) []string {
+	switch v := raw.(type) {
+	case string:
+		return []string{v}
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func isReadOnlyAction(lower string) bool {
+	verb := lower
+	if idx := strings.IndexByte(lower, ':'); idx != -1 {
+		verb = lower[idx+1:]
+	}
+	for _, roPrefix := range []string{"get", "list", "describe", "head", "batchget", "select"} {
+		if strings.HasPrefix(verb, roPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func maxPrivilege(a, b domain.PrivilegeTier) domain.PrivilegeTier {
+	rank := func(p domain.PrivilegeTier) int {
+		switch p {
+		case domain.PrivilegeAdmin:
+			return 4
+		case domain.PrivilegeMutating:
+			return 3
+		case domain.PrivilegeUnknown:
+			return 2
+		case domain.PrivilegeReadOnly:
+			return 1
+		default:
+			return 0
+		}
+	}
+	if rank(b) > rank(a) {
+		return b
+	}
+	return a
 }
 
 func decodeAssumeRoleDoc(s string) (string, error) {

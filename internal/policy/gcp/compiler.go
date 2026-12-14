@@ -58,7 +58,6 @@ func Compile(spec *domain.GCPWorkloadTrust) ([]policy.CompiledRule, error) {
 	prov := compileProvider(spec)
 
 	if len(spec.Bindings) == 0 {
-		// Standalone provider candidate (e.g. Terraform plan without separate IAM binding in same module)
 		r := buildRule(prov, -1, domain.GCPIAMBinding{
 			Role:   "standalone-provider",
 			Member: "*",
@@ -74,21 +73,24 @@ func Compile(spec *domain.GCPWorkloadTrust) ([]policy.CompiledRule, error) {
 }
 
 type compiledProvider struct {
-	spec        *domain.GCPWorkloadTrust
-	audiences   []string
-	attrProgs   map[string]cel.Program
-	attrToClaim map[string]string
-	condProg    cel.Program
-	condCS      []claimConstraint
-	compileErr  error
+	spec          *domain.GCPWorkloadTrust
+	audiences     []string
+	attrProgs     map[string]cel.Program
+	attrTemplates map[string]attributeTemplate
+	attrToClaim   map[string]string
+	condProg      cel.Program
+	condClauses   [][]claimConstraint
+	condOpaque    string
+	compileErr    error
 }
 
 func compileProvider(spec *domain.GCPWorkloadTrust) *compiledProvider {
 	cp := &compiledProvider{
-		spec:        spec,
-		audiences:   resolveAudiences(spec),
-		attrProgs:   make(map[string]cel.Program, len(spec.AttributeMap)),
-		attrToClaim: make(map[string]string, len(spec.AttributeMap)),
+		spec:          spec,
+		audiences:     resolveAudiences(spec),
+		attrProgs:     make(map[string]cel.Program, len(spec.AttributeMap)),
+		attrTemplates: make(map[string]attributeTemplate, len(spec.AttributeMap)),
+		attrToClaim:   make(map[string]string, len(spec.AttributeMap)),
 	}
 
 	keys := make([]string, 0, len(spec.AttributeMap))
@@ -119,8 +121,11 @@ func compileProvider(spec *domain.GCPWorkloadTrust) *compiledProvider {
 			return cp
 		}
 		cp.attrProgs[attrKey] = prog
-		if srcClaim, ok := resolveAttributeSource(ast); ok {
-			cp.attrToClaim[attrKey] = srcClaim
+		if tmpl, ok := resolveAttributeTemplate(ast); ok {
+			cp.attrTemplates[attrKey] = tmpl
+			if len(tmpl.claims) == 1 && len(tmpl.delims) == 2 && tmpl.delims[0] == "" && tmpl.delims[1] == "" {
+				cp.attrToClaim[attrKey] = tmpl.claims[0]
+			}
 		}
 	}
 
@@ -150,7 +155,13 @@ func compileProvider(spec *domain.GCPWorkloadTrust) *compiledProvider {
 			return cp
 		}
 		cp.condProg = prog
-		cp.condCS = extractConditionConstraints(ast, cp.attrToClaim)
+		clauses, opaque, dnfErr := extractConditionDNF(ast, cp.attrToClaim, cp.attrTemplates)
+		if dnfErr != nil {
+			cp.compileErr = dnfErr
+			return cp
+		}
+		cp.condClauses = clauses
+		cp.condOpaque = opaque
 	}
 
 	return cp
@@ -194,7 +205,7 @@ type gcpRule struct {
 	disabled    bool
 	prov        *compiledProvider
 	filterKind  bindingFilterKind
-	filterKey   string // e.g. "google.subject" or "attribute.repository"
+	filterKey   string
 	filterValue string
 	compileErr  error
 	hints       policy.ScopeHints
@@ -233,32 +244,52 @@ func buildRule(prov *compiledProvider, idx int, b domain.GCPIAMBinding) *gcpRule
 	r.filterKey = fKey
 	r.filterValue = fVal
 
-	cs := slices.Clone(prov.condCS)
-	switch kind {
-	case bindingExactSubject:
-		if srcClaim, ok := prov.attrToClaim["google.subject"]; ok {
-			cs = append(cs, claimConstraint{claim: srcClaim, op: "eq", val: fVal})
-		}
-	case bindingExactAttribute:
-		if srcClaim, ok := prov.attrToClaim[fKey]; ok {
-			cs = append(cs, claimConstraint{claim: srcClaim, op: "eq", val: fVal})
+	var bindingCS []claimConstraint
+	var opaqueReasons []string
+	if prov.condOpaque != "" {
+		opaqueReasons = append(opaqueReasons, prov.condOpaque)
+	}
+
+	if kind == bindingExactSubject || kind == bindingExactAttribute {
+		if tmpl, ok := prov.attrTemplates[fKey]; ok {
+			decomposed, dOK := matchTemplateValue(tmpl, fVal)
+			if dOK {
+				bindingCS = append(bindingCS, decomposed...)
+			} else {
+				opaqueReasons = append(opaqueReasons, fmt.Sprintf("IAM binding value %q does not match attributeMapping[%q] template", fVal, fKey))
+			}
+		} else {
+			opaqueReasons = append(opaqueReasons, fmt.Sprintf("attributeMapping[%q] uses an opaque CEL expression that cannot be inverted statically", fKey))
 		}
 	}
 
-	sel := constraintsToSelector(cs)
+	baseClauses := prov.condClauses
+	if len(baseClauses) == 0 {
+		baseClauses = [][]claimConstraint{{}}
+	}
+
+	selectors := make([]policy.TargetSelector, 0, len(baseClauses))
+	for _, clause := range baseClauses {
+		merged := make([]claimConstraint, 0, len(clause)+len(bindingCS))
+		merged = append(merged, clause...)
+		merged = append(merged, bindingCS...)
+		sel, clauseOpaque := constraintsToSelector(merged)
+		selectors = append(selectors, sel)
+		if clauseOpaque != "" {
+			opaqueReasons = append(opaqueReasons, clauseOpaque)
+		}
+	}
+
 	r.hints = policy.ScopeHints{
-		Issuers:              []string{domain.GitHubActionsIssuer},
-		Audiences:            slices.Clone(prov.audiences),
-		MissingAudienceCheck: false, // GCP WIF always enforces either allowedAudiences or the canonical provider URI
-		Selectors:            []policy.TargetSelector{sel},
+		Issuers:                []string{domain.GitHubActionsIssuer},
+		Audiences:              slices.Clone(prov.audiences),
+		MissingAudienceCheck:   false,
+		OpaqueConstraintReason: strings.Join(opaqueReasons, "; "),
+		Selectors:              selectors,
 	}
 	return r
 }
 
-// parsePrincipalMember parses GCP WIF IAM binding strings:
-//   - `principal://iam.googleapis.com/projects/.../workloadIdentityPools/<pool>/subject/<sub>`
-//   - `principalSet://iam.googleapis.com/projects/.../workloadIdentityPools/<pool>/*`
-//   - `principalSet://iam.googleapis.com/projects/.../workloadIdentityPools/<pool>/attribute.<name>/<val>`
 func parsePrincipalMember(member string) (bindingFilterKind, string, string, error) {
 	m := strings.TrimSpace(member)
 	if m == "" || m == "*" {
@@ -304,7 +335,7 @@ func parsePrincipalMember(member string) (bindingFilterKind, string, string, err
 					Reason:  fmt.Sprintf("malformed attribute principalSet %q", m),
 				}
 			}
-			attrKey := tail[:attrSlash] // e.g. "attribute.repository"
+			attrKey := tail[:attrSlash]
 			attrVal := tail[attrSlash+1:]
 			return bindingExactAttribute, attrKey, attrVal, nil
 		}
@@ -331,7 +362,6 @@ func (r *gcpRule) Evaluate(bag domain.ClaimBag) (bool, error) {
 		return false, nil
 	}
 
-	// Audience check
 	matchedAud := false
 	for _, reqAud := range bag.Audiences {
 		normReq := strings.TrimPrefix(reqAud, "https:")
@@ -360,7 +390,6 @@ func (r *gcpRule) Evaluate(bag domain.ClaimBag) (bool, error) {
 		})
 		if err != nil {
 			if isMissingKeyCELError(err) {
-				// Optional claim missing on this token -> attribute remains unset
 				continue
 			}
 			return false, &policy.UnsupportedExpressionError{
@@ -397,7 +426,6 @@ func (r *gcpRule) Evaluate(bag domain.ClaimBag) (bool, error) {
 		}
 	}
 
-	// Evaluate IAM binding constraint against mapped attributes
 	switch r.filterKind {
 	case bindingAllInPool:
 		return true, nil

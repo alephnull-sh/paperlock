@@ -16,6 +16,7 @@ type cloudFlags struct {
 	awsRegion         string
 	awsEndpoint       string
 	azureEntra        bool
+	azureAppIDs       []string
 	azureSubs         []string
 	azureGraphBaseURL string
 	azureARMBaseURL   string
@@ -31,7 +32,8 @@ func (cf *cloudFlags) bind(cmd *cobra.Command) {
 	cmd.Flags().StringVar(&cf.awsEndpoint, "aws-endpoint", "", "Custom AWS IAM/STS endpoint URL")
 	_ = cmd.Flags().MarkHidden("aws-endpoint")
 
-	cmd.Flags().BoolVar(&cf.azureEntra, "azure", false, "Discover Entra ID App Registration FICs and Flexible FICs (Graph /beta)")
+	cmd.Flags().BoolVar(&cf.azureEntra, "azure", false, "Discover all Entra ID App Registration FICs and Flexible FICs (Graph /beta)")
+	cmd.Flags().StringSliceVar(&cf.azureAppIDs, "azure-app-id", nil, "Target specific Entra Application client/object ID(s) without full tenant enumeration")
 	cmd.Flags().StringSliceVar(&cf.azureSubs, "azure-subscription", nil, "Azure subscription ID(s) to scan for User-Assigned Managed Identity FICs/FFICs")
 	cmd.Flags().StringVar(&cf.azureGraphBaseURL, "azure-graph-url", "", "Custom Microsoft Graph base URL")
 	cmd.Flags().StringVar(&cf.azureARMBaseURL, "azure-arm-url", "", "Custom Azure Resource Manager base URL")
@@ -46,7 +48,7 @@ func (cf *cloudFlags) bind(cmd *cobra.Command) {
 }
 
 func (cf cloudFlags) hasAny() bool {
-	return cf.aws || cf.azureEntra || len(cf.azureSubs) > 0 || len(cf.gcpProjects) > 0
+	return cf.aws || cf.azureEntra || len(cf.azureAppIDs) > 0 || len(cf.azureSubs) > 0 || len(cf.gcpProjects) > 0
 }
 
 func (cf cloudFlags) userAgent() string {
@@ -73,9 +75,10 @@ func (cf cloudFlags) collectAll(ctx context.Context) ([]domain.CloudIdentity, er
 		all = append(all, ids...)
 	}
 
-	if cf.azureEntra || len(cf.azureSubs) > 0 {
+	if cf.azureEntra || len(cf.azureAppIDs) > 0 || len(cf.azureSubs) > 0 {
 		col, err := azureprovider.NewCollector(azureprovider.Config{
 			IncludeEntraApps: cf.azureEntra,
+			AppIDs:           cf.azureAppIDs,
 			Subscriptions:    cf.azureSubs,
 			GraphBaseURL:     cf.azureGraphBaseURL,
 			ARMBaseURL:       cf.azureARMBaseURL,

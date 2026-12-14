@@ -31,7 +31,6 @@ jobs:
           candidate: testdata/tfplan-candidate.json
           github-bundle: testdata/github-bundle.json
           expected-org: acme
-          redact: "true"
           fail-on-findings: "false"
 
   oidc-ground-truth:

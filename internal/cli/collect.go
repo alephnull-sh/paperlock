@@ -40,7 +40,7 @@ func newCollectCloudCmd(stdout, stderr io.Writer) *cobra.Command {
 		Short: "Export federated OIDC identities from AWS, Azure, and/or GCP to a bundle JSON",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !f.cloud.hasAny() {
-				return errors.New("specify at least one cloud source (--aws, --azure, --azure-subscription, or --gcp-project)")
+				return errors.New("specify at least one cloud source (--aws, --azure, --azure-app-id, --azure-subscription, or --gcp-project)")
 			}
 			ids, err := f.cloud.collectAll(cmd.Context())
 			if err != nil {

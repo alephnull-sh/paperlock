@@ -39,7 +39,7 @@ func newSetupCmd(stdout io.Writer) *cobra.Command {
 }
 
 const setupAWSGuide = `=== AWS IAM (Read-Only Least-Privilege Policy) ===
-Attach this read-only policy to your auditor IAM role (no GetRole or GetPolicyVersion fan-out required):
+Attach this read-only policy to your auditor IAM role (` + "`iam:ListRolePolicies`" + ` and ` + "`iam:GetRolePolicy`" + ` are optional and used only to classify inline privilege hints):
 
 {
   "Version": "2012-10-17",
@@ -51,7 +51,9 @@ Attach this read-only policy to your auditor IAM role (no GetRole or GetPolicyVe
         "iam:ListOpenIDConnectProviders",
         "iam:GetOpenIDConnectProvider",
         "iam:ListRoles",
-        "iam:ListAttachedRolePolicies"
+        "iam:ListAttachedRolePolicies",
+        "iam:ListRolePolicies",
+        "iam:GetRolePolicy"
       ],
       "Resource": "*"
     }
@@ -60,9 +62,9 @@ Attach this read-only policy to your auditor IAM role (no GetRole or GetPolicyVe
 `
 
 const setupAzureGuide = `=== Microsoft Entra ID + Azure ARM (Read-Only) ===
-1. Entra App Registrations (Graph /beta classic + Flexible FICs):
+1. Entra App Registrations (Graph /beta classic + Flexible FICs; target individual apps with --azure-app-id):
    Grant Microsoft Graph Application permission (or Directory role):
-     - Application.Read.All  (or Directory role: "Application Administrator" / "Global Reader")
+     - Application.Read.All  (or Directory role: "Global Reader")
 
 2. Subscription User-Assigned Managed Identities (ARM 2025-01-31-preview):
    Assign built-in RBAC role on target subscription(s):
@@ -73,7 +75,7 @@ const setupAzureGuide = `=== Microsoft Entra ID + Azure ARM (Read-Only) ===
 `
 
 const setupGCPGuide = `=== Google Cloud Workload Identity Federation (Read-Only) ===
-Grant a minimal custom role (or predefined IAM Reviewer + WIF Viewer) on target project(s):
+Grant a minimal custom role (or predefined IAM Reviewer + WIF Viewer) on target project(s) (include shared WIF pool host projects in --gcp-project):
 
 Required permissions:
   - resourcemanager.projects.get
@@ -94,12 +96,12 @@ Example gcloud bindings:
 
 const setupGitHubGuide = `=== GitHub Fine-Grained PAT / GitHub App Permissions (Read-Only) ===
 Repository permissions:
-  - Metadata:       Read-only  (required; also unlocks Repository Rulesets!)
-  - Actions:        Read-only  (reads Environments & OIDC custom sub templates)
-  - Contents:       Read-only  (reads .github/workflows/*.yml on private repos when needed)
-  - Administration: Read-only  (required ONLY to verify classic Branch Protection; not needed if using Rulesets)
+  - Metadata:       Read-only  (required)
+  - Administration: Read-only  (required to verify classic Branch Protection AND ruleset bypass_actors)
+  - Actions:        Read-only  (reads Environments and repository OIDC custom sub templates)
+  - Contents:       Read-only  (reads .github/workflows/*.yml on public or reusable-workflow repos)
 
 Organization permissions:
-  - Custom properties: Read-only  (verifies values_editable_by on April 2026 OIDC custom properties)
-  - Administration:    Read-only  (reads org-level OIDC custom sub claim templates)
+  - Administration:    Read-only  (reads organization-level OIDC custom sub templates and parent ruleset bypasses)
+  - Custom properties: Read-only  (verifies values_editable_by on organization repository custom properties)
 `

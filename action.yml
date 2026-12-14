@@ -1,5 +1,5 @@
 name: paperlock
-description: Verify whether the GitHub governance behind your AWS, Azure, and GCP OIDC trust policies actually holds
+description: Verify whether the GitHub governance behind your AWS, Azure, and GCP OIDC trust policies holds in practice
 author: alephnull-sh
 
 branding:
@@ -8,7 +8,7 @@ branding:
 
 inputs:
   candidate:
-    description: Candidate Terraform plan JSON (terraform show -json) or policy file/directory
+    description: Candidate Terraform plan JSON (terraform show -json) or policy JSON file/directory
     required: false
     default: ""
   cloud-bundle:
@@ -31,10 +31,6 @@ inputs:
     description: Set to 'true' to fail on intentionally wide branch/repo wildcards
     required: false
     default: "false"
-  redact:
-    description: Set to 'true' to HMAC-redact identifiers in emitted artifacts
-    required: false
-    default: "false"
   json-out:
     description: Output path for paperlock.report.v1 JSON
     required: false
@@ -44,13 +40,13 @@ inputs:
     required: false
     default: paperlock.sarif
   fail-on-findings:
-    description: Exit non-zero when gated findings (exit 1) or unverified gates (exit 2) occur
+    description: Exit non-zero when gated findings (exit 1), unverified gates (exit 2), or runtime errors (exit 3) occur
     required: false
     default: "true"
 
 outputs:
   exit-code:
-    description: Numeric exit code returned by paperlock scan (0, 1, or 2)
+    description: Numeric exit code returned by paperlock scan (0, 1, 2, or 3)
     value: ${{ steps.scan.outputs.exit_code }}
   json-path:
     description: Path to generated paperlock.report.v1 JSON report
@@ -88,7 +84,6 @@ runs:
         INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
         INPUT_EXPECTED_ORG: ${{ inputs.expected-org }}
         INPUT_FAIL_ON_BROAD: ${{ inputs.fail-on-broad-trust }}
-        INPUT_REDACT: ${{ inputs.redact }}
         INPUT_JSON_OUT: ${{ inputs.json-out }}
         INPUT_SARIF_OUT: ${{ inputs.sarif-out }}
         INPUT_FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
@@ -113,28 +108,23 @@ runs:
         if [[ "${INPUT_FAIL_ON_BROAD}" == "true" ]]; then
           args+=("--fail-on-broad-trust")
         fi
-        if [[ "${INPUT_REDACT}" == "true" ]]; then
-          args+=("--redact")
-        fi
         if [[ -n "${INPUT_JSON_OUT}" ]]; then
           args+=("--json-out" "${INPUT_JSON_OUT}")
         fi
         if [[ -n "${INPUT_SARIF_OUT}" ]]; then
           args+=("--sarif-out" "${INPUT_SARIF_OUT}")
         fi
-
-        SUMMARY_TMP="$(mktemp)"
-        args+=("--summary-out" "${SUMMARY_TMP}")
+        if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+          args+=("--summary-out" "${GITHUB_STEP_SUMMARY}")
+        fi
 
         rc=0
         "${PAPERLOCK_BIN}" "${args[@]}" || rc=$?
         echo "exit_code=${rc}" >> "${GITHUB_OUTPUT}"
 
-        if [[ -s "${SUMMARY_TMP}" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
-          cat "${SUMMARY_TMP}" >> "${GITHUB_STEP_SUMMARY}"
+        if [[ "${rc}" -ge 3 ]]; then
+          exit "${rc}"
         fi
-        rm -f "${SUMMARY_TMP}"
-
         if [[ "${INPUT_FAIL_ON_FINDINGS}" == "true" && "${rc}" -ne 0 ]]; then
           exit "${rc}"
         fi

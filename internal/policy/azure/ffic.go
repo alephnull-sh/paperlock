@@ -13,7 +13,7 @@ import (
 const (
 	maxFFICBytes   = 8192
 	maxFFICDepth   = 64
-	maxDNFBranches = 32
+	maxDNFBranches = 64
 )
 
 type fficNode interface {
@@ -345,58 +345,84 @@ func (p *fficParser) parsePredicate() (fficNode, error) {
 }
 
 // extractFFICSelectors expands a parsed FFIC AST into bounded conjunctive
-// clauses and extracts a TargetSelector per disjunctive branch.
-func extractFFICSelectors(root fficNode) []policy.TargetSelector {
-	clauses := expandDNF(root)
-	out := make([]policy.TargetSelector, 0, len(clauses))
-	for _, preds := range clauses {
-		out = append(out, predsToSelector(preds))
+// clauses and extracts a TargetSelector per disjunctive branch. Returns an
+// UnsupportedExpressionError if expansion exceeds maxDNFBranches rather than
+// silently truncating clauses.
+func extractFFICSelectors(root fficNode) ([]policy.TargetSelector, string, error) {
+	clauses, err := expandDNF(root)
+	if err != nil {
+		return nil, "", err
 	}
-	return out
+	out := make([]policy.TargetSelector, 0, len(clauses))
+	var opaqueReasons []string
+	for _, preds := range clauses {
+		sel, opaque := predsToSelector(preds)
+		out = append(out, sel)
+		if opaque != "" {
+			opaqueReasons = append(opaqueReasons, opaque)
+		}
+	}
+	return out, strings.Join(opaqueReasons, "; "), nil
 }
 
-func expandDNF(n fficNode) [][]*fficPredicate {
+func expandDNF(n fficNode) ([][]*fficPredicate, error) {
 	switch v := n.(type) {
 	case *fficPredicate:
-		return [][]*fficPredicate{{v}}
+		return [][]*fficPredicate{{v}}, nil
 	case *fficBinary:
-		left := expandDNF(v.left)
-		right := expandDNF(v.right)
-		if v.op == fficOr {
-			combined := append(left, right...)
-			if len(combined) > maxDNFBranches {
-				return combined[:maxDNFBranches]
-			}
-			return combined
+		left, err := expandDNF(v.left)
+		if err != nil {
+			return nil, err
 		}
-		// AND cross-product
+		right, err := expandDNF(v.right)
+		if err != nil {
+			return nil, err
+		}
+		if v.op == fficOr {
+			if len(left)+len(right) > maxDNFBranches {
+				return nil, &policy.UnsupportedExpressionError{
+					Dialect: "entra-ffic",
+					Reason:  fmt.Sprintf("claimsMatchingExpression exceeds %d disjunctive branches", maxDNFBranches),
+				}
+			}
+			return append(left, right...), nil
+		}
 		var prod [][]*fficPredicate
 		for _, l := range left {
 			for _, r := range right {
+				if len(prod) >= maxDNFBranches {
+					return nil, &policy.UnsupportedExpressionError{
+						Dialect: "entra-ffic",
+						Reason:  fmt.Sprintf("claimsMatchingExpression exceeds %d conjunctive DNF branches", maxDNFBranches),
+					}
+				}
 				merged := make([]*fficPredicate, 0, len(l)+len(r))
 				merged = append(merged, l...)
 				merged = append(merged, r...)
 				prod = append(prod, merged)
-				if len(prod) >= maxDNFBranches {
-					return prod
-				}
 			}
 		}
-		return prod
+		return prod, nil
 	default:
-		return nil
+		return nil, nil
 	}
 }
 
-func predsToSelector(preds []*fficPredicate) policy.TargetSelector {
+func predsToSelector(preds []*fficPredicate) (policy.TargetSelector, string) {
 	var sel policy.TargetSelector
 	hasSub := false
+	subCount := 0
+	var opaque []string
 
 	for _, pr := range preds {
 		isWild := pr.op == fficMatches
 		switch pr.claimKey {
 		case "sub":
 			hasSub = true
+			subCount++
+			if isWild && strings.HasPrefix(strings.TrimSpace(pr.literal), "*") && strings.TrimSpace(pr.literal) != "*" {
+				opaque = append(opaque, fmt.Sprintf("leading-wildcard sub pattern %q", pr.literal))
+			}
 			parsed := policy.ParseGitHubSubjectPattern(pr.literal, isWild)
 			mergeSelector(&sel, parsed)
 		case "repository":
@@ -408,11 +434,16 @@ func predsToSelector(preds []*fficPredicate) policy.TargetSelector {
 				if parts := strings.SplitN(pr.literal, "/", 2); len(parts) == 2 {
 					sel.Org = parts[0]
 				}
+				sel.IsOrgWildcard = false
 			}
 		case "repository_owner":
 			if isWild && policy.ContainsWildcard(pr.literal) {
-				sel.Org = strings.TrimRight(pr.literal, "*?")
-				sel.IsUnanchoredOrgPrefix = true
+				if pr.literal == "*" {
+					sel.IsOpenSubject = true
+				} else {
+					sel.Org = strings.TrimRight(pr.literal, "*?")
+					sel.IsUnanchoredOrgPrefix = true
+				}
 			} else {
 				sel.Org = pr.literal
 			}
@@ -420,15 +451,19 @@ func predsToSelector(preds []*fficPredicate) policy.TargetSelector {
 			if id, err := strconv.ParseInt(pr.literal, 10, 64); err == nil {
 				sel.RepoID = id
 				sel.HasImmutableIDPin = true
+			} else {
+				opaque = append(opaque, fmt.Sprintf("non-numeric repository_id %q", pr.literal))
 			}
 		case "repository_owner_id":
 			if id, err := strconv.ParseInt(pr.literal, 10, 64); err == nil {
 				sel.OwnerID = id
+			} else {
+				opaque = append(opaque, fmt.Sprintf("non-numeric repository_owner_id %q", pr.literal))
 			}
 		case "environment":
 			sel.Environment = pr.literal
 			if isWild && policy.ContainsWildcard(pr.literal) {
-				sel.IsBranchWildcard = true
+				sel.IsEnvWildcard = true
 			} else {
 				sel.IsBranchWildcard = false
 			}
@@ -440,17 +475,8 @@ func predsToSelector(preds []*fficPredicate) policy.TargetSelector {
 				sel.IsBranchWildcard = false
 			}
 		case "job_workflow_ref", "workflow_ref":
+			// Keep caller Repo/Ref unbound when only job_workflow_ref is constrained.
 			sel.WorkflowRef = pr.literal
-			wOrg, wRepo, wRef := policy.ExtractRepoFromWorkflowRef(pr.literal)
-			if sel.Org == "" && wOrg != "" {
-				sel.Org = wOrg
-			}
-			if sel.Repo == "" && wRepo != "" && !policy.ContainsWildcard(wRepo) {
-				sel.Repo = wRepo
-			}
-			if sel.Ref == "" && wRef != "" {
-				sel.Ref = wRef
-			}
 		case "event_name":
 			if pr.literal == "pull_request" {
 				sel.AllowsPullRequest = true
@@ -459,8 +485,9 @@ func predsToSelector(preds []*fficPredicate) policy.TargetSelector {
 			if strings.EqualFold(pr.literal, "true") {
 				sel.IsBranchWildcard = false
 			}
-		case "aud", "iss", "runner_environment", "actor", "ref_type", "repository_visibility":
-			// Evaluated directly
+		case "aud", "iss":
+		case "runner_environment", "actor", "ref_type", "repository_visibility":
+			opaque = append(opaque, fmt.Sprintf("auxiliary claim %q", pr.claimKey))
 		default:
 			if sel.CustomProperties == nil {
 				sel.CustomProperties = make(map[string]string)
@@ -470,17 +497,26 @@ func predsToSelector(preds []*fficPredicate) policy.TargetSelector {
 		}
 	}
 
+	if subCount > 1 {
+		opaque = append(opaque, "multiple conjunctive sub predicates")
+	}
+	if sel.Org != "" || sel.OwnerID > 0 || sel.Repo != "" || sel.RepoID > 0 || sel.RepoPattern != "" {
+		sel.IsOpenSubject = false
+	}
+
 	if !hasSub {
-		if sel.Org == "" && sel.OwnerID == 0 && sel.Repo == "" && sel.RepoID == 0 && sel.RepoPattern == "" && sel.WorkflowRef == "" {
-			sel.IsOpenSubject = true
-		} else if sel.Repo == "" && sel.RepoID == 0 && sel.RepoPattern == "" && sel.WorkflowRef == "" {
+		if sel.Org == "" && sel.OwnerID == 0 && sel.Repo == "" && sel.RepoID == 0 && sel.RepoPattern == "" {
+			if sel.WorkflowRef == "" {
+				sel.IsOpenSubject = true
+			}
+		} else if sel.Repo == "" && sel.RepoID == 0 && sel.RepoPattern == "" && !sel.IsUnanchoredOrgPrefix {
 			sel.IsOrgWildcard = true
 		}
-		if sel.Environment == "" && sel.Ref == "" && sel.WorkflowRef == "" && len(sel.CustomProperties) == 0 {
+		if sel.Environment == "" && sel.Ref == "" && len(sel.CustomProperties) == 0 {
 			sel.IsBranchWildcard = true
 		}
 	}
-	return sel
+	return sel, strings.Join(opaque, "; ")
 }
 
 func mergeSelector(dst *policy.TargetSelector, src policy.TargetSelector) {
@@ -492,8 +528,9 @@ func mergeSelector(dst *policy.TargetSelector, src policy.TargetSelector) {
 	}
 	if src.Repo != "" {
 		dst.Repo = src.Repo
+		dst.IsOrgWildcard = false
 	}
-	if src.RepoPattern != "" {
+	if src.RepoPattern != "" && dst.Repo == "" {
 		dst.RepoPattern = src.RepoPattern
 	}
 	if src.RepoID > 0 {
@@ -501,9 +538,17 @@ func mergeSelector(dst *policy.TargetSelector, src policy.TargetSelector) {
 	}
 	if src.Environment != "" {
 		dst.Environment = src.Environment
+		if !src.IsEnvWildcard {
+			dst.IsBranchWildcard = false
+		}
 	}
 	if src.Ref != "" {
-		dst.Ref = src.Ref
+		if dst.Ref == "" || dst.Ref == "*" {
+			dst.Ref = src.Ref
+		}
+		if !policy.ContainsWildcard(src.Ref) {
+			dst.IsBranchWildcard = false
+		}
 	}
 	if src.WorkflowRef != "" {
 		dst.WorkflowRef = src.WorkflowRef
@@ -518,10 +563,15 @@ func mergeSelector(dst *policy.TargetSelector, src policy.TargetSelector) {
 		dst.HasImmutableIDPin = true
 	}
 	dst.IsOpenSubject = dst.IsOpenSubject || src.IsOpenSubject
-	dst.IsUnanchoredOrgPrefix = dst.IsUnanchoredOrgPrefix || src.IsUnanchoredOrgPrefix
-	dst.IsOrgWildcard = dst.IsOrgWildcard || src.IsOrgWildcard
-	dst.IsUnanchoredRepoPrefix = dst.IsUnanchoredRepoPrefix || src.IsUnanchoredRepoPrefix
-	dst.IsBranchWildcard = dst.IsBranchWildcard || src.IsBranchWildcard
+	if dst.Repo == "" {
+		dst.IsUnanchoredOrgPrefix = dst.IsUnanchoredOrgPrefix || src.IsUnanchoredOrgPrefix
+		dst.IsOrgWildcard = dst.IsOrgWildcard || src.IsOrgWildcard
+		dst.IsUnanchoredRepoPrefix = dst.IsUnanchoredRepoPrefix || src.IsUnanchoredRepoPrefix
+	}
+	if dst.Environment == "" && (dst.Ref == "" || policy.ContainsWildcard(dst.Ref)) {
+		dst.IsBranchWildcard = dst.IsBranchWildcard || src.IsBranchWildcard
+	}
+	dst.IsEnvWildcard = dst.IsEnvWildcard || src.IsEnvWildcard
 	for k, v := range src.CustomProperties {
 		if dst.CustomProperties == nil {
 			dst.CustomProperties = make(map[string]string)

@@ -1,20 +1,16 @@
-# Contributing to `paperlock`
+# Contributing
 
-## Core Invariants
-
-Every change to `paperlock` must preserve four invariants:
-
-1. **Read-only by construction.** Cloud and VCS collectors may only issue read-only API requests and never exchange OIDC tokens or mutate remote state.
-2. **Hard evidence boundary.** Missing permissions (`401`/`403`), unreadable org templates, or unsupported policy constructs must resolve to `unverified`, never `verified` (`reviewed-gate`).
-3. **Paper Locks vs. Broad Trusts.** Do not conflate intentionally wide dev/PR roles (`broad-trust`) with broken gates (`paper-lock` — where a cloud policy attempts to restrict to an environment, branch, tag, workflow, or custom property and GitHub silently defeats it).
-4. **Bounded deterministic evaluation.** Policy compilers (AWS IAM, Entra FFIC, GCP CEL) must enforce strict input/cost bounds and produce concrete token witnesses for exposed findings.
-
-## Local Validation
-
-Before opening a pull request, run:
+Run the full check suite before opening a pull request:
 
 ```sh
 make validate
 ```
 
-`make validate` runs `gofmt` verification, `go vet`, unit tests, race-detector tests, a `CGO_ENABLED=0` static build, and a clean `go mod tidy` check.
+`make validate` checks `gofmt`, `go vet`, unit tests, `-race` tests, `CGO_ENABLED=0` cross-builds, and `go mod tidy`.
+
+A few rules we keep across the codebase:
+
+- Collectors only make read-only API calls and never mint or exchange OIDC tokens.
+- Missing visibility (`401`/`403`, omitted ruleset `bypass_actors`, uncomputed Terraform `after_unknown` values, or unsupported policy operators) must report `unverified` (`exit 2`), never `verified` (`exit 0`).
+- Keep broken gates (`paper-lock`) distinct from intentionally wide read-only CI roles (`broad-trust`), so CI runs do not drown in false positives on `terraform plan` roles.
+- Enforce explicit size and DNF branch limits on untrusted IAM, FFIC, and CEL inputs.
